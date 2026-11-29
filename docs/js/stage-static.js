@@ -1,5 +1,6 @@
 import { StageHost, makeSessionCode } from './p2p.js';
 import { putBlob, getObjectUrl, listBlobIds } from './db.js';
+import { classifyUrl, youtubeEmbedUrl, isFrameBlockedHost } from './links.js';
 
 const DEFAULT_BG_URL = './assets/default-master-bg.svg';
 
@@ -20,6 +21,14 @@ const qrCodeText = document.getElementById('qrCodeText');
 const qrUrlText = document.getElementById('qrUrlText');
 const qrStatusPill = document.getElementById('qrStatusPill');
 const unlockBanner = document.getElementById('unlockBanner');
+const qrMiniBtn = document.getElementById('qrMiniBtn');
+const qrCard = document.getElementById('qrCard');
+const linkLayer = document.getElementById('linkLayer');
+const linkFrame = document.getElementById('linkFrame');
+const linkFallback = document.getElementById('linkFallback');
+const linkFallbackTitle = document.getElementById('linkFallbackTitle');
+const linkFallbackBtn = document.getElementById('linkFallbackBtn');
+const linkOpenExternal = document.getElementById('linkOpenExternal');
 
 // Runtime state
 const cachedAssetIds = new Set();
@@ -33,6 +42,8 @@ let fadeOutAnimFrame = null;
 let videoStopTimer = null;
 let cursorHideTimer = null;
 let host = null;
+let currentLinkUrl = null;
+let qrCollapseTimer = null;
 
 const state = {
   sessionId: '',
@@ -232,6 +243,104 @@ function hideVisualLayer() {
   currentSlideAssetId = null;
 }
 
+// --- Links (YouTube / web pages) ---
+function hideLinkLayer() {
+  if (!linkLayer.classList.contains('visible') && !currentLinkUrl) return;
+  linkLayer.classList.remove('visible');
+  linkFallback.classList.add('hidden');
+  linkOpenExternal.classList.add('hidden');
+  currentLinkUrl = null;
+  setTimeout(() => {
+    if (!linkLayer.classList.contains('visible')) linkFrame.src = 'about:blank';
+  }, 400);
+}
+
+function openExternalWindow(url) {
+  // Note: 'noopener' makes window.open return null even on success, so detach manually.
+  const w = window.open(url, '_blank');
+  if (w) {
+    try { w.opener = null; } catch {}
+  }
+  return Boolean(w);
+}
+
+function showLink(msg) {
+  const url = String(msg.url || '');
+  if (!/^https?:\/\//i.test(url)) return false;
+  hideVisualLayer();
+  hideVideoLayer();
+  hideLinkLayer();
+  clearTimeout(videoStopTimer);
+  const info = classifyUrl(url);
+  currentLinkUrl = url;
+  linkFallback.classList.add('hidden');
+  linkOpenExternal.classList.add('hidden');
+  let note = '';
+
+  if (info.kind === 'youtube') {
+    linkFrame.src = youtubeEmbedUrl(info, { muted: !state.stageAudioUnlocked });
+    linkLayer.classList.add('visible');
+  } else if (msg.mode === 'window' || isFrameBlockedHost(url)) {
+    // Page refuses to be embedded: open in a separate window, or ask for one click (popup blockers).
+    linkFrame.src = 'about:blank';
+    linkLayer.classList.add('visible');
+    if (openExternalWindow(url)) {
+      linkLayer.classList.remove('visible');
+      note = 'window';
+    } else {
+      linkFallbackTitle.textContent = msg.title || url;
+      linkFallback.classList.remove('hidden');
+      note = 'fallback';
+    }
+  } else {
+    linkFrame.src = url;
+    linkLayer.classList.add('visible');
+    linkOpenExternal.classList.remove('hidden');
+  }
+
+  state.visual = {
+    type: 'link',
+    itemId: msg.itemId || null,
+    title: msg.title || url,
+    assetId: null,
+    url,
+    linkKind: info.kind,
+    linkNote: note,
+    slideIndex: 0,
+    slideCount: 0,
+    playing: false,
+    currentTime: 0,
+    duration: 0,
+    muted: false,
+    volume: 1,
+  };
+  return true;
+}
+
+linkFallbackBtn.addEventListener('click', () => {
+  if (currentLinkUrl) openExternalWindow(currentLinkUrl);
+});
+linkOpenExternal.addEventListener('click', () => {
+  if (currentLinkUrl) openExternalWindow(currentLinkUrl);
+});
+
+// --- QR overlay: collapses to a small corner button once a remote is paired ---
+function setQrCollapsed(collapsed) {
+  clearTimeout(qrCollapseTimer);
+  qrOverlay.classList.toggle('collapsed', collapsed);
+  if (!collapsed && state.remoteCount > 0) {
+    // Re-expanded by hand while paired: tuck it away again after a while.
+    qrCollapseTimer = setTimeout(() => setQrCollapsed(true), 20000);
+  }
+}
+qrMiniBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setQrCollapsed(false);
+});
+qrCard.addEventListener('click', () => {
+  if (state.remoteCount > 0) setQrCollapsed(true);
+});
+
 function clearVisualToBackground() {
   hideVisualLayer();
   hideVideoLayer();
@@ -253,6 +362,7 @@ function clearVisualToBackground() {
 
 // --- Smooth Video Playback ---
 function hideVideoLayer() {
+  hideLinkLayer();
   clearTimeout(videoStopTimer);
   if (!videoLayer.classList.contains('visible') && !stageVideo.src) return;
   videoLayer.classList.remove('visible');
@@ -267,13 +377,18 @@ function hideVideoLayer() {
 }
 
 async function startVideoAsset(assetId) {
-  clearTimeout(videoStopTimer);
-  hideVisualLayer();
   const url = await getObjectUrl(assetId);
   if (!url) return;
+  await startVideoSource(assetId, url);
+}
 
-  if (currentVideoAssetId !== assetId) {
-    currentVideoAssetId = assetId;
+async function startVideoSource(key, url) {
+  clearTimeout(videoStopTimer);
+  hideVisualLayer();
+  hideLinkLayer();
+
+  if (currentVideoAssetId !== key) {
+    currentVideoAssetId = key;
     stageVideo.src = url;
     stageVideo.currentTime = 0;
     stageVideo.load();
@@ -415,6 +530,21 @@ async function handleCommand(msg, conn) {
       break;
     }
 
+    case 'remote:open-link': {
+      if (showLink(msg)) {
+        if (state.visual.linkKind === 'video') {
+          // Direct video file: reuse the native video element (controls on the phone keep working).
+          linkLayer.classList.remove('visible');
+          state.visual.type = 'video';
+          state.visual.playing = true;
+          await startVideoSource(`url:${msg.url}`, msg.url);
+        } else {
+          broadcastState();
+        }
+      }
+      break;
+    }
+
     case 'remote:clear-visual':
       clearVisualToBackground();
       break;
@@ -532,6 +662,7 @@ async function init() {
     },
     onRemoteCountChange: (count) => {
       state.remoteCount = count;
+      setQrCollapsed(count > 0);
       if (count > 0) {
         qrStatusPill.textContent = count === 1 ? '● שלט מחובר' : `● ${count} שלטים מחוברים`;
         qrStatusPill.classList.add('paired');

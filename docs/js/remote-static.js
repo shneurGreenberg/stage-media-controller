@@ -9,6 +9,15 @@ import {
 } from './db.js';
 import { convertPdfFileToSlideBlobs, convertPptxFileToSlideBlobs } from './client-converter.js';
 import { RemoteClient } from './p2p.js';
+import {
+  loadLinks,
+  saveLinks,
+  resetLinks,
+  makeLinkId,
+  normalizeUrl,
+  hostOf,
+  classifyUrl,
+} from './links.js';
 
 // DOM references
 const connDot = document.getElementById('connDot');
@@ -86,12 +95,24 @@ const audioVolumePct = document.getElementById('audioVolumePct');
 
 const toastEl = document.getElementById('toast');
 
+// Links DOM
+const countLinks = document.getElementById('countLinks');
+const uploadBar = document.getElementById('uploadBar');
+const linksPanel = document.getElementById('linksPanel');
+const linksList = document.getElementById('linksList');
+const linkAddForm = document.getElementById('linkAddForm');
+const linkUrlInput = document.getElementById('linkUrlInput');
+const linkTitleInput = document.getElementById('linkTitleInput');
+const linkWindowInput = document.getElementById('linkWindowInput');
+const linksResetBtn = document.getElementById('linksResetBtn');
+
 // App state
 let sessionId = null;
 let client = null;
 let activeTab = 'decks';
 let library = { activeBackgroundId: null, backgrounds: [], images: [], videos: [], audios: [], decks: [] };
 let stageState = null;
+let links = loadLinks();
 const stageCachedAssets = new Set();
 let preview = null; // { type: 'deck'|'image'|'video', itemId, slideIndex }
 let isScrubbingVideo = false;
@@ -277,7 +298,12 @@ const UPLOAD_CONFIG = {
 };
 
 function updateUploadBar() {
+  const isLinks = activeTab === 'links';
+  uploadBar.classList.toggle('hidden', isLinks);
+  linksPanel.classList.toggle('hidden', !isLinks);
+  libraryGrid.classList.toggle('hidden', isLinks);
   const cfg = UPLOAD_CONFIG[activeTab];
+  if (!cfg) return;
   uploadHeading.textContent = cfg.heading;
   uploadSubtext.textContent = cfg.subtext;
   fileUploadInput.accept = cfg.accept;
@@ -720,6 +746,13 @@ function renderStageState() {
     liveSlideCounter.textContent = `${(vis.slideIndex || 0) + 1} / ${total}`;
     livePrevSlideBtn.disabled = vis.slideIndex <= 0;
     liveNextSlideBtn.disabled = vis.slideIndex >= total - 1;
+  } else if (vis.type === 'link') {
+    liveBadge.className = 'status-badge badge-live';
+    liveBadge.textContent = 'קישור בשידור · LIVE';
+    liveTitle.textContent =
+      vis.linkNote === 'window' ? `${vis.title} (נפתח בחלון נפרד)`
+      : vis.linkNote === 'fallback' ? `${vis.title} (ממתין ללחיצה על המסך)`
+      : vis.title;
   } else if (vis.type === 'video') {
     liveBadge.className = 'status-badge badge-live';
     liveBadge.textContent = 'וידאו בשידור · LIVE';
@@ -785,8 +818,151 @@ async function deleteItem(category, id, title) {
   showToast('הפריט נמחק');
 }
 
+// --- Links / playlist ---
+function linkIcon(kind) {
+  return kind === 'youtube' ? '▶️' : kind === 'video' ? '🎞️' : '🌐';
+}
+
+function openLinkOnStage(item) {
+  if (!client?.connected) {
+    showToast('לא מחובר למסך');
+    return;
+  }
+  client.send({
+    type: 'remote:open-link',
+    itemId: item.id,
+    title: item.title,
+    url: item.url,
+    mode: item.mode || 'auto',
+  });
+  showToast('נשלח למסך');
+}
+
+function moveLink(index, delta) {
+  const j = index + delta;
+  if (j < 0 || j >= links.length) return;
+  [links[index], links[j]] = [links[j], links[index]];
+  saveLinks(links);
+  renderLinks();
+}
+
+function renderLinks() {
+  countLinks.textContent = String(links.length);
+  if (activeTab !== 'links') return;
+  linksList.innerHTML = '';
+  const liveVis = stageState?.visual;
+  links.forEach((item, index) => {
+    const info = classifyUrl(item.url);
+    const isLive = (liveVis?.type === 'link' || liveVis?.type === 'video') && liveVis.itemId === item.id;
+
+    const row = document.createElement('div');
+    row.className = `link-row${isLive ? ' is-live' : ''}`;
+
+    const main = document.createElement('button');
+    main.type = 'button';
+    main.className = 'link-main';
+    main.addEventListener('click', () => openLinkOnStage(item));
+
+    const icon = document.createElement('span');
+    icon.className = 'link-icon';
+    icon.textContent = linkIcon(info.kind);
+    const text = document.createElement('span');
+    text.className = 'link-text';
+    const title = document.createElement('span');
+    title.className = 'link-title';
+    title.dir = 'auto';
+    title.textContent = item.title || item.url;
+    const sub = document.createElement('span');
+    sub.className = 'link-sub';
+    sub.textContent = hostOf(item.url);
+    if (item.mode === 'window') {
+      const badge = document.createElement('span');
+      badge.className = 'link-badge';
+      badge.textContent = 'חלון נפרד';
+      sub.appendChild(badge);
+    }
+    if (isLive) {
+      const tag = document.createElement('span');
+      tag.className = 'link-live-tag';
+      tag.textContent = 'LIVE';
+      sub.appendChild(tag);
+    }
+    text.append(title, sub);
+    main.append(icon, text);
+
+    const tools = document.createElement('div');
+    tools.className = 'link-tools';
+    const up = document.createElement('button');
+    up.type = 'button';
+    up.className = 'link-tool-btn';
+    up.textContent = '▲';
+    up.setAttribute('aria-label', 'הזז למעלה');
+    up.disabled = index === 0;
+    up.addEventListener('click', () => moveLink(index, -1));
+    const down = document.createElement('button');
+    down.type = 'button';
+    down.className = 'link-tool-btn';
+    down.textContent = '▼';
+    down.setAttribute('aria-label', 'הזז למטה');
+    down.disabled = index === links.length - 1;
+    down.addEventListener('click', () => moveLink(index, 1));
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'link-tool-btn link-tool-del';
+    del.textContent = '✕';
+    del.setAttribute('aria-label', 'מחק');
+    del.addEventListener('click', () => {
+      if (!confirm(`להסיר מהרשימה: "${item.title || item.url}"?`)) return;
+      links.splice(index, 1);
+      saveLinks(links);
+      renderLinks();
+    });
+    tools.append(up, down, del);
+
+    row.append(main, tools);
+    linksList.appendChild(row);
+  });
+  if (!links.length) {
+    const empty = document.createElement('div');
+    empty.className = 'link-sub';
+    empty.style.padding = '16px';
+    empty.textContent = 'הרשימה ריקה. הוסיפו קישור למעלה.';
+    linksList.appendChild(empty);
+  }
+}
+
+linkAddForm.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const url = normalizeUrl(linkUrlInput.value);
+  if (!url) {
+    showToast('קישור לא תקין');
+    return;
+  }
+  const info = classifyUrl(url);
+  links.push({
+    id: makeLinkId(),
+    title: linkTitleInput.value.trim() || hostOf(url) + (info.kind === 'youtube' ? ' (YouTube)' : ''),
+    url,
+    ...(linkWindowInput.checked ? { mode: 'window' } : {}),
+  });
+  saveLinks(links);
+  linkUrlInput.value = '';
+  linkTitleInput.value = '';
+  linkWindowInput.checked = false;
+  renderLinks();
+  showToast('נוסף לרשימה');
+  requestAnimationFrame(() => linksList.lastElementChild?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+});
+
+linksResetBtn.addEventListener('click', () => {
+  if (!confirm('לשחזר את רשימת ברירת המחדל? השינויים שלך ברשימה יימחקו.')) return;
+  links = resetLinks();
+  renderLinks();
+});
+
 // --- Render Library Grid ---
 async function renderLibrary() {
+  renderLinks();
   countDecks.textContent = String(library.decks.length);
   countImages.textContent = String(library.images.length);
   countVideos.textContent = String(library.videos.length);
