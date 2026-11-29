@@ -106,6 +106,16 @@
             <button id="videoMuteBtn" class="btn btn-ghost" type="button">🔊</button>
           </div>
         </div>
+
+        <!-- Live YouTube sound controls -->
+        <div id="liveYtControls" class="live-video-controls hidden">
+          <button id="ytUnmuteBtn" class="btn btn-secondary btn-flex" type="button">🔊 הפעל קול</button>
+          <div class="audio-volume-row yt-volume-row">
+            <span class="vol-icon">🔈</span>
+            <input id="ytVolumeSlider" class="range-slider" type="range" min="0" max="100" step="2" value="100" />
+            <span id="ytVolumePct" class="vol-pct">100%</span>
+          </div>
+        </div>
       </section>
 
       <!-- Local PREVIEW Panel (Private on Phone — Stage does NOT change until "הצג על המסך") -->

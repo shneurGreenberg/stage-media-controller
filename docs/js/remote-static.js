@@ -37,6 +37,11 @@ const liveSlideCounter = document.getElementById('liveSlideCounter');
 const livePrevSlideBtn = document.getElementById('livePrevSlideBtn');
 const liveNextSlideBtn = document.getElementById('liveNextSlideBtn');
 const liveVideoControls = document.getElementById('liveVideoControls');
+const liveYtControls = document.getElementById('liveYtControls');
+const ytUnmuteBtn = document.getElementById('ytUnmuteBtn');
+const ytVolumeSlider = document.getElementById('ytVolumeSlider');
+const ytVolumePct = document.getElementById('ytVolumePct');
+let isDraggingYtVolume = false;
 const videoTimeCurrent = document.getElementById('videoTimeCurrent');
 const videoTimeDuration = document.getElementById('videoTimeDuration');
 const videoSeekSlider = document.getElementById('videoSeekSlider');
@@ -690,6 +695,19 @@ async function renderPreview() {
   }
 }
 
+// --- YouTube sound controls (link videos) ---
+ytUnmuteBtn.addEventListener('click', () => {
+  const muted = Boolean(stageState?.visual?.ytMuted);
+  client?.send({ type: 'remote:yt-control', action: muted ? 'unmute' : 'mute' });
+});
+ytVolumeSlider.addEventListener('pointerdown', () => { isDraggingYtVolume = true; });
+ytVolumeSlider.addEventListener('input', () => {
+  const val = Number(ytVolumeSlider.value);
+  ytVolumePct.textContent = `${val}%`;
+  client?.send({ type: 'remote:yt-control', action: 'volume', value: val });
+});
+ytVolumeSlider.addEventListener('change', () => { isDraggingYtVolume = false; });
+
 // --- Persistent Background Audio Controls ---
 audioPlayPauseBtn.addEventListener('click', () => client?.send({ type: 'remote:audio-control', action: 'toggle' }));
 audioFadeBtn.addEventListener('click', () => {
@@ -730,6 +748,7 @@ function renderStageState() {
   clearToBgBtn.disabled = !isLive;
   liveDeckControls.classList.add('hidden');
   liveVideoControls.classList.add('hidden');
+  liveYtControls.classList.add('hidden');
 
   if (!isLive) {
     liveBadge.className = 'status-badge badge-idle';
@@ -755,6 +774,15 @@ function renderStageState() {
       vis.linkNote === 'window' ? `${vis.title} (נפתח בחלון נפרד)`
       : vis.linkNote === 'fallback' ? `${vis.title} (ממתין ללחיצה על המסך)`
       : vis.title;
+    if (vis.linkKind === 'youtube' && !vis.linkNote) {
+      liveYtControls.classList.remove('hidden');
+      ytUnmuteBtn.textContent = vis.ytMuted ? '🔊 הפעל קול' : '🔇 השתק';
+      ytUnmuteBtn.classList.toggle('btn-warn', Boolean(vis.ytMuted));
+      if (!isDraggingYtVolume && typeof vis.ytVolume === 'number') {
+        ytVolumeSlider.value = String(vis.ytVolume);
+        ytVolumePct.textContent = vis.ytMuted ? 'מושתק' : `${Math.round(vis.ytVolume)}%`;
+      }
+    }
   } else if (vis.type === 'video') {
     liveBadge.className = 'status-badge badge-live';
     liveBadge.textContent = 'וידאו בשידור · LIVE';
@@ -766,7 +794,7 @@ function renderStageState() {
   const aud = stageState.audio || {};
   const hasTrack = Boolean(aud.assetId);
   audioPlayPauseBtn.disabled = !hasTrack;
-  audioStopBtn.disabled = !hasTrack || !aud.playing;
+  audioStopBtn.disabled = !hasTrack || (!aud.playing && !aud.pausedByVideo);
   audioFadeBtn.disabled = !hasTrack || !aud.playing || Boolean(aud.fadingOut);
   audioLoopBtn.classList.toggle('loop-on', Boolean(aud.loop));
   audioLiveDot.classList.toggle('playing', Boolean(aud.playing));
@@ -778,9 +806,11 @@ function renderStageState() {
   } else {
     audioTrackTitle.textContent = aud.title || 'רצועת שמע';
     audioTrackMeta.textContent = aud.fadingOut
-      ? 'דועך בהדרגה...'
+      ? (aud.playing && stageState.visual?.type && stageState.visual.type !== 'idle' ? 'דועך בהדרגה בגלל הסרטון...' : 'דועך בהדרגה...')
       : aud.playing
       ? `מתנגן ברקע · ${formatTime(aud.currentTime)} / ${formatTime(aud.duration)}`
+      : aud.pausedByVideo
+      ? 'הושהתה בזמן סרטון · הקש ▶ להמשך'
       : 'מושהה';
     audioPlayPauseBtn.textContent = aud.playing ? '⏸' : '▶';
   }

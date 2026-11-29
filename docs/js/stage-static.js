@@ -47,6 +47,7 @@ let currentSlideAssetId = null;
 let currentVideoAssetId = null;
 let currentAudioAssetId = null;
 let fadeOutAnimFrame = null;
+let duckingForVideo = false;
 let videoStopTimer = null;
 let cursorHideTimer = null;
 let host = null;
@@ -84,6 +85,7 @@ const state = {
     currentTime: 0,
     duration: 0,
     fadingOut: false,
+    pausedByVideo: false,
   },
 };
 
@@ -261,6 +263,89 @@ function hideVisualLayer() {
   currentSlideAssetId = null;
 }
 
+// --- YouTube sound handling ---
+// Goal: YouTube links play WITH sound. If the browser blocks autoplay-with-sound we start muted and
+// unmute automatically on the first gesture on the stage (or when the phone asks for it).
+const GESTURE_KEY = 'smc_stage_gesture';
+let gestureRemembered = false;
+try { gestureRemembered = sessionStorage.getItem(GESTURE_KEY) === '1'; } catch { /* ignore */ }
+let ytVolume = 100;
+let ytPlayerState = null;
+let ytFallbackMuted = false;
+let ytWatchdog = null;
+let ytTimers = [];
+let ytAutoUnmuteTries = 0;
+let ytHasError = false;
+let ytUserMuted = false; // phone asked for mute: never auto-unmute against that
+
+function ytIsLive() {
+  return state.visual.type === 'link' && state.visual.linkKind === 'youtube';
+}
+function ytCommand(func, args = '') {
+  try {
+    linkFrame.contentWindow?.postMessage(JSON.stringify({ event: 'command', func, args }), '*');
+  } catch { /* ignore */ }
+}
+function ytReset() {
+  clearTimeout(ytWatchdog);
+  ytWatchdog = null;
+  ytTimers.forEach(clearTimeout);
+  ytTimers = [];
+  ytPlayerState = null;
+  ytFallbackMuted = false;
+  ytAutoUnmuteTries = 0;
+  ytHasError = false;
+  ytUserMuted = false;
+}
+function ytUnmute() {
+  if (!ytIsLive()) return;
+  ytCommand('unMute');
+  ytCommand('setVolume', [ytVolume]);
+  state.visual.ytMuted = false;
+  state.visual.ytVolume = ytVolume;
+}
+function ytBegin(info, url) {
+  ytReset();
+  ytVolume = 100;
+  linkFrame.src = youtubeEmbedUrl(info, { muted: false });
+  // If playback never starts (autoplay with sound blocked), restart muted; first gesture will unmute.
+  ytWatchdog = setTimeout(() => {
+    if (!ytIsLive() || currentLinkUrl !== url) return;
+    if (!ytHasError && ytPlayerState !== null && ytPlayerState !== 1 && ytPlayerState !== 3) {
+      ytFallbackMuted = true;
+      ytPlayerState = null;
+      linkFrame.src = youtubeEmbedUrl(info, { muted: true });
+      state.visual.ytMuted = true;
+      broadcastState();
+    }
+  }, 4500);
+}
+// Any real user gesture on the stage: remember it and make sure YouTube has sound.
+function onStageGesture() {
+  if (!gestureRemembered) {
+    gestureRemembered = true;
+    try { sessionStorage.setItem(GESTURE_KEY, '1'); } catch { /* ignore */ }
+  }
+  unlockStageMedia(false);
+  if (ytIsLive() && !ytUserMuted && (state.visual.ytMuted || ytFallbackMuted)) {
+    ytUnmute();
+    broadcastState();
+    // If the gesture left the video paused/not started (e.g. a click on the player toggles pause), start it.
+    setTimeout(() => {
+      if (ytIsLive() && ytPlayerState !== 1 && ytPlayerState !== 3 && ytPlayerState !== 0) ytCommand('playVideo');
+    }, 600);
+  }
+}
+// A click inside the YouTube iframe never reaches this document, but it moves focus into the frame and
+// grants user activation to this page as well: treat that as a gesture.
+window.addEventListener('blur', () => {
+  setTimeout(() => {
+    if (document.activeElement === linkFrame && ytIsLive()) onStageGesture();
+  }, 0);
+});
+document.addEventListener('pointerdown', onStageGesture, { capture: true, passive: true });
+document.addEventListener('keydown', onStageGesture, { capture: true, passive: true });
+
 // --- Links (YouTube / web pages) ---
 function hideLinkLayer() {
   if (!linkLayer.classList.contains('visible') && !currentLinkUrl) return;
@@ -268,6 +353,7 @@ function hideLinkLayer() {
   linkFallback.classList.add('hidden');
   linkOpenExternal.classList.add('hidden');
   currentLinkUrl = null;
+  ytReset();
   setTimeout(() => {
     if (!linkLayer.classList.contains('visible')) linkFrame.src = 'about:blank';
   }, 400);
@@ -285,6 +371,7 @@ function openExternalWindow(url) {
 function showLink(msg) {
   const url = String(msg.url || '');
   if (!/^https?:\/\//i.test(url)) return false;
+  duckBackgroundMusic();
   hideVisualLayer();
   hideVideoLayer();
   hideLinkLayer();
@@ -296,7 +383,8 @@ function showLink(msg) {
   let note = '';
 
   if (info.kind === 'youtube') {
-    linkFrame.src = youtubeEmbedUrl(info, { muted: !state.stageAudioUnlocked });
+    // Try to start WITH sound; a watchdog falls back to muted autoplay if the browser blocks it.
+    ytBegin(info, url);
     linkLayer.classList.add('visible');
   } else if (msg.mode === 'window' || isFrameBlockedHost(url)) {
     // Page refuses to be embedded: open in a separate window, or ask for one click (popup blockers).
@@ -331,6 +419,8 @@ function showLink(msg) {
     duration: 0,
     muted: false,
     volume: 1,
+    ytMuted: false,
+    ytVolume: ytVolume,
   };
   return true;
 }
@@ -401,6 +491,7 @@ async function startVideoAsset(assetId) {
 }
 
 async function startVideoSource(key, url) {
+  duckBackgroundMusic();
   clearTimeout(videoStopTimer);
   hideVisualLayer();
   hideLinkLayer();
@@ -451,35 +542,61 @@ stageVideo.addEventListener('ended', () => {
 
 // --- Independent Background Audio Engine ---
 function cancelAudioFade() {
+  duckingForVideo = false;
   if (fadeOutAnimFrame) {
-    cancelAnimationFrame(fadeOutAnimFrame);
+    clearInterval(fadeOutAnimFrame);
     fadeOutAnimFrame = null;
   }
 }
 
-function startAudioFadeOut(durationMs = 3000) {
+const VIDEO_DUCK_MS = 1800;  // gentle fade when a video/link starts
+const RESUME_FADE_MS = 1200; // gentle fade-in when the user resumes music after a video
+
+// Ramp bgAudio volume linearly from -> to; calls done() when finished (or never if cancelled).
+// Uses a timer (not requestAnimationFrame) so the fade still completes when a popup window covers the
+// stage and the browser throttles/pauses animation frames.
+function rampAudioVolume(from, to, durationMs, done) {
   cancelAudioFade();
+  const startTime = performance.now();
+  const tick = () => {
+    const t = Math.min(1, (performance.now() - startTime) / durationMs);
+    bgAudio.volume = Math.max(0, Math.min(1, from + (to - from) * t));
+    if (t >= 1) {
+      clearInterval(fadeOutAnimFrame);
+      fadeOutAnimFrame = null;
+      done?.();
+    }
+  };
+  fadeOutAnimFrame = setInterval(tick, 40);
+}
+
+// keepPosition=false: classic manual "fade" (stop and rewind).
+// keepPosition=true: pause where it is so the user can resume with the play button.
+function startAudioFadeOut(durationMs = 3000, keepPosition = false) {
   state.audio.fadingOut = true;
   broadcastState();
-  const startVol = bgAudio.volume;
-  const startTime = performance.now();
-
-  function step(now) {
-    const t = Math.min(1, (now - startTime) / durationMs);
-    bgAudio.volume = Math.max(0, startVol * (1 - t));
-    if (t < 1) {
-      fadeOutAnimFrame = requestAnimationFrame(step);
+  rampAudioVolume(bgAudio.volume, 0, durationMs, () => {
+    duckingForVideo = false;
+    bgAudio.pause();
+    if (keepPosition) {
+      bgAudio.volume = state.audio.volume; // restore slider level for the next resume
+      state.audio.pausedByVideo = true;
     } else {
-      fadeOutAnimFrame = null;
-      bgAudio.pause();
       bgAudio.currentTime = 0;
-      state.audio.playing = false;
-      state.audio.fadingOut = false;
       state.audio.currentTime = 0;
-      broadcastState();
     }
-  }
-  fadeOutAnimFrame = requestAnimationFrame(step);
+    state.audio.playing = false;
+    state.audio.fadingOut = false;
+    broadcastState();
+  });
+  duckingForVideo = keepPosition; // after rampAudioVolume (which clears it via cancelAudioFade)
+}
+
+// Called whenever a link or a video starts on the stage: background music fades out and pauses.
+function duckBackgroundMusic() {
+  if (!currentAudioAssetId || state.audio.fadingOut) return;
+  if (!state.audio.playing || bgAudio.paused) return;
+  startAudioFadeOut(VIDEO_DUCK_MS, true);
 }
 
 let lastAudioProg = 0;
@@ -589,12 +706,22 @@ stageBgReset.addEventListener('click', async () => {
 
 // --- YouTube: return to the background when the video ends ---
 linkFrame.addEventListener('load', () => {
-  if (state.visual.type !== 'link' || state.visual.linkKind !== 'youtube') return;
-  try {
-    linkFrame.contentWindow?.postMessage(JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }), '*');
-  } catch {
-    // ignore
-  }
+  if (!ytIsLive()) return;
+  const listen = () => {
+    try {
+      linkFrame.contentWindow?.postMessage(JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }), '*');
+    } catch { /* ignore */ }
+  };
+  listen();
+  // Ensure sound + full volume once the player is up (skipped in muted fallback until a gesture).
+  ytTimers.forEach(clearTimeout);
+  ytTimers = [900, 2200].map((ms) => setTimeout(() => {
+    listen();
+    if (ytIsLive() && (!ytFallbackMuted || state.stageAudioUnlocked)) {
+      ytUnmute();
+      broadcastState();
+    }
+  }, ms));
 });
 window.addEventListener('message', (ev) => {
   let originHost = '';
@@ -606,9 +733,36 @@ window.addEventListener('message', (ev) => {
   }
   const ended = data?.event === 'onStateChange' && data.info === 0;
   const infoEnded = data?.event === 'infoDelivery' && data.info?.playerState === 0;
-  if ((ended || infoEnded) && state.visual.type === 'link' && state.visual.linkKind === 'youtube') {
+  if ((ended || infoEnded) && ytIsLive()) {
     clearVisualToBackground();
+    return;
   }
+  if (!ytIsLive()) return;
+  // Track player state / mute / volume so the phone can show and control sound.
+  let changed = false;
+  const info = data?.info;
+  if (data?.event === 'onStateChange' && typeof info === 'number') ytPlayerState = info;
+  if (data?.event === 'infoDelivery' && info && typeof info === 'object') {
+    if (typeof info.playerState === 'number') ytPlayerState = info.playerState;
+    if (info.videoData?.errorCode) ytHasError = true;
+    if (typeof info.muted === 'boolean' && state.visual.ytMuted !== info.muted) {
+      state.visual.ytMuted = info.muted;
+      changed = true;
+    }
+    if (typeof info.volume === 'number' && state.visual.ytVolume !== info.volume) {
+      state.visual.ytVolume = info.volume;
+      changed = true;
+    }
+  }
+  if (ytPlayerState === 1) {
+    clearTimeout(ytWatchdog);
+    // Playing but muted although the stage has had a gesture: unmute (a few tries only).
+    if (state.visual.ytMuted && !ytUserMuted && (state.stageAudioUnlocked || gestureRemembered) && ytAutoUnmuteTries < 3) {
+      ytAutoUnmuteTries += 1;
+      ytUnmute();
+    }
+  }
+  if (changed) broadcastState();
 });
 
 // --- Handle Incoming Commands from Mobile Remote ---
@@ -670,6 +824,26 @@ async function handleCommand(msg, conn) {
       clearVisualToBackground();
       break;
 
+    case 'remote:yt-control': {
+      if (!ytIsLive()) break;
+      if (msg.action === 'unmute') {
+        ytUserMuted = false;
+        ytUnmute();
+        ytCommand('playVideo');
+      } else if (msg.action === 'mute') {
+        ytUserMuted = true;
+        ytCommand('mute');
+        state.visual.ytMuted = true;
+      } else if (msg.action === 'volume' && Number.isFinite(Number(msg.value))) {
+        ytVolume = Math.max(0, Math.min(100, Math.round(Number(msg.value))));
+        ytCommand('setVolume', [ytVolume]);
+        state.visual.ytVolume = ytVolume;
+        if (ytVolume > 0) { ytUserMuted = false; ytCommand('unMute'); state.visual.ytMuted = false; }
+      }
+      broadcastState();
+      break;
+    }
+
     case 'remote:video-control': {
       if (state.visual.type !== 'video') break;
       if (msg.action === 'play') {
@@ -705,6 +879,7 @@ async function handleCommand(msg, conn) {
     case 'remote:audio-control': {
       if (msg.action === 'play-track') {
         cancelAudioFade();
+        state.audio.pausedByVideo = false;
         const url = await getObjectUrl(msg.assetId);
         if (!url) break;
         currentAudioAssetId = msg.assetId;
@@ -719,31 +894,46 @@ async function handleCommand(msg, conn) {
         bgAudio.play().catch(() => {});
         state.audio.playing = true;
       } else if (msg.action === 'toggle' && currentAudioAssetId) {
+        const wasDucked = state.audio.pausedByVideo;
         cancelAudioFade();
         state.audio.fadingOut = false;
+        state.audio.pausedByVideo = false;
         if (bgAudio.paused) {
-          bgAudio.volume = state.audio.volume;
-          bgAudio.play().catch(() => {});
           state.audio.playing = true;
+          if (wasDucked) {
+            bgAudio.volume = 0;
+            bgAudio.play().catch(() => {});
+            rampAudioVolume(0, state.audio.volume, RESUME_FADE_MS);
+          } else {
+            bgAudio.volume = state.audio.volume;
+            bgAudio.play().catch(() => {});
+          }
         } else {
           bgAudio.pause();
           state.audio.playing = false;
         }
       } else if (msg.action === 'stop') {
         cancelAudioFade();
+        state.audio.pausedByVideo = false;
         bgAudio.pause();
         bgAudio.currentTime = 0;
         state.audio.playing = false;
         state.audio.fadingOut = false;
         state.audio.currentTime = 0;
       } else if (msg.action === 'fade-out' && state.audio.playing) {
+        state.audio.pausedByVideo = false;
+        cancelAudioFade();
         startAudioFadeOut(3000);
         return;
       } else if (msg.action === 'volume' && Number.isFinite(Number(msg.value))) {
-        cancelAudioFade();
-        state.audio.fadingOut = false;
         state.audio.volume = Math.max(0, Math.min(1, Number(msg.value)));
-        bgAudio.volume = state.audio.volume;
+        if (duckingForVideo) {
+          // Video-triggered fade in progress: remember the level, restored on resume; don't cancel the fade.
+        } else {
+          cancelAudioFade();
+          state.audio.fadingOut = false;
+          bgAudio.volume = state.audio.volume;
+        }
       } else if (msg.action === 'loop') {
         state.audio.loop = !state.audio.loop;
         bgAudio.loop = state.audio.loop;

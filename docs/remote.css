@@ -1116,3 +1116,10 @@ body {
 .links-panel.hidden { display: none; }
 .links-hint { padding: 8px 12px; border-radius: 10px; background: rgba(245, 158, 11, 0.16); color: #fbbf24; font-size: 13px; }
 .links-hint.hidden { display: none; }
+
+/* YouTube sound controls */
+#liveYtControls { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+#liveYtControls.hidden { display: none; }
+#ytUnmuteBtn.btn-warn { background: linear-gradient(135deg, #f59e0b, #ef4444); color: #fff; }
+.yt-volume-row { width: 100%; }
+.yt-volume-row .range-slider { flex: 1; }
