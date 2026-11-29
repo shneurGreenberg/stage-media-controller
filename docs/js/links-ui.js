@@ -2,15 +2,17 @@
  * Shared links panel (used on the stage/PC and on the phone controller).
  * Renders: big "+ הוסף קישור" button, add/edit form, grouped list with play / edit / move / delete.
  */
-import { classifyUrl, hostOf, normalizeUrl } from './links.js';
-
-const ICONS = { youtube: '▶️', video: '🎞️', page: '🌐' };
+import { hostOf, normalizeUrl } from './links.js';
+import { attachThumb } from './link-thumbs.js';
 
 export function createLinksPanel(root, { getLinks, isLive, onPlay, onOp, canEdit = () => true, onBlocked }) {
   root.classList.add('lk-root');
   let editingId = null; // null = closed, '' = adding, otherwise item id
   let formOpen = false;
   let lastSig = '';
+  let pendingRemove = null; // item id awaiting inline confirmation
+  let pendingReset = false;
+  let confirmTimer = null;
 
   const el = (tag, cls, text) => {
     const n = document.createElement(tag);
@@ -23,6 +25,15 @@ export function createLinksPanel(root, { getLinks, isLive, onPlay, onOp, canEdit
     if (canEdit()) return true;
     onBlocked?.();
     return false;
+  }
+
+  function armConfirm() {
+    clearTimeout(confirmTimer);
+    confirmTimer = setTimeout(() => {
+      pendingRemove = null;
+      pendingReset = false;
+      render(true);
+    }, 7000);
   }
 
   function openForm(id) {
@@ -102,7 +113,7 @@ export function createLinksPanel(root, { getLinks, isLive, onPlay, onOp, canEdit
   function render(force = false) {
     // Skip identical re-renders so a form that is being typed in is never wiped by state syncs.
     const links0 = getLinks();
-    const sig = JSON.stringify([links0, links0.map((l) => Boolean(isLive?.(l))), formOpen, editingId]);
+    const sig = JSON.stringify([links0, links0.map((l) => Boolean(isLive?.(l))), formOpen, editingId, pendingRemove, pendingReset]);
     if (!force && sig === lastSig) return;
     lastSig = sig;
     root.textContent = '';
@@ -126,7 +137,6 @@ export function createLinksPanel(root, { getLinks, isLive, onPlay, onOp, canEdit
       }
       lastGroup = item.group || lastGroup;
 
-      const info = classifyUrl(item.url);
       const live = Boolean(isLive?.(item));
       const row = el('div', `lk-row${live ? ' is-live' : ''}`);
 
@@ -140,7 +150,38 @@ export function createLinksPanel(root, { getLinks, isLive, onPlay, onOp, canEdit
       if (item.mode === 'window') sub.appendChild(el('span', 'lk-badge', 'חלון נפרד'));
       if (live) sub.appendChild(el('span', 'lk-live', 'LIVE'));
       text.append(t, sub);
-      main.append(el('span', 'lk-icon', ICONS[info.kind] || '🌐'), text);
+      const thumb = el('span', 'lk-thumb');
+      attachThumb(thumb, item);
+      main.append(thumb, text);
+
+      if (pendingRemove === item.id) {
+        row.classList.add('is-confirming');
+        const q = el('div', 'lk-confirm');
+        const qt = el('span', 'lk-confirm-text', `להסיר מהרשימה: ${item.title || item.url}?`);
+        qt.dir = 'auto';
+        q.appendChild(qt);
+        const yes = el('button', 'lk-btn lk-btn-danger', 'הסר');
+        yes.type = 'button';
+        yes.addEventListener('click', () => {
+          clearTimeout(confirmTimer);
+          pendingRemove = null;
+          onOp({ op: 'remove', id: item.id });
+          render(true);
+        });
+        const no = el('button', 'lk-btn lk-btn-ghost', 'ביטול');
+        no.type = 'button';
+        no.addEventListener('click', () => {
+          clearTimeout(confirmTimer);
+          pendingRemove = null;
+          render(true);
+        });
+        const qb = el('div', 'lk-confirm-btns');
+        qb.append(yes, no);
+        q.appendChild(qb);
+        row.append(q);
+        list.appendChild(row);
+        return;
+      }
 
       const tools = el('div', 'lk-tools');
       const mk = (label, aria, fn, cls = '') => {
@@ -161,7 +202,9 @@ export function createLinksPanel(root, { getLinks, isLive, onPlay, onOp, canEdit
         down,
         mk('✕', 'הסר', () => {
           if (!guard()) return;
-          if (confirm(`להסיר מהרשימה: "${item.title || item.url}"?`)) onOp({ op: 'remove', id: item.id });
+          pendingRemove = item.id;
+          armConfirm();
+          render(true);
         }, 'lk-del'),
       );
       row.append(main, tools);
@@ -171,13 +214,36 @@ export function createLinksPanel(root, { getLinks, isLive, onPlay, onOp, canEdit
     root.appendChild(list);
 
     const foot = el('div', 'lk-foot');
-    const reset = el('button', 'lk-btn lk-btn-ghost', 'שחזר רשימת ברירת מחדל');
-    reset.type = 'button';
-    reset.addEventListener('click', () => {
-      if (!guard()) return;
-      if (confirm('לשחזר את רשימת ברירת המחדל? השינויים שלך ברשימה יימחקו.')) onOp({ op: 'reset' });
-    });
-    foot.appendChild(reset);
+    if (pendingReset) {
+      foot.classList.add('is-confirming');
+      foot.appendChild(el('span', 'lk-confirm-text', 'לשחזר? השינויים ברשימה יימחקו.'));
+      const yes = el('button', 'lk-btn lk-btn-danger', 'שחזר');
+      yes.type = 'button';
+      yes.addEventListener('click', () => {
+        clearTimeout(confirmTimer);
+        pendingReset = false;
+        onOp({ op: 'reset' });
+        render(true);
+      });
+      const no = el('button', 'lk-btn lk-btn-ghost', 'ביטול');
+      no.type = 'button';
+      no.addEventListener('click', () => {
+        clearTimeout(confirmTimer);
+        pendingReset = false;
+        render(true);
+      });
+      foot.append(yes, no);
+    } else {
+      const reset = el('button', 'lk-btn lk-btn-ghost', 'שחזר רשימת ברירת מחדל');
+      reset.type = 'button';
+      reset.addEventListener('click', () => {
+        if (!guard()) return;
+        pendingReset = true;
+        armConfirm();
+        render(true);
+      });
+      foot.appendChild(reset);
+    }
     root.appendChild(foot);
   }
 

@@ -524,9 +524,11 @@ async function openLink(msg) {
 }
 
 function applyLinksOpAndBroadcast(op) {
-  if (!applyLinksOp(linksStore, op)) return;
-  saveStageLinks(linksStore);
-  linksPanel.render();
+  // Always answer with the current list (even when nothing changed) so the phone never waits in vain.
+  if (applyLinksOp(linksStore, op)) {
+    saveStageLinks(linksStore);
+    linksPanel.render();
+  }
   host?.broadcast({ type: 'links:sync', links: linksStore.links });
 }
 

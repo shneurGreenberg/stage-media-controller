@@ -103,6 +103,7 @@ let library = { activeBackgroundId: null, backgrounds: [], images: [], videos: [
 let stageState = null;
 let links = loadLinksCache();
 let bgSyncPending = false;
+let linksOpTimer = null;
 const stageCachedAssets = new Set();
 let preview = null; // { type: 'deck'|'image'|'video', itemId, slideIndex }
 let isScrubbingVideo = false;
@@ -222,6 +223,7 @@ function connectToSession(code) {
     },
     onMessage: (msg) => {
       if (msg.type === 'links:sync' && Array.isArray(msg.links)) {
+        clearTimeout(linksOpTimer);
         links = msg.links;
         saveLinksCache(links);
         renderLinks();
@@ -842,7 +844,12 @@ const linksUi = createLinksPanel(linksRoot, {
     return Boolean(v && (v.type === 'link' || v.type === 'video') && v.itemId === item.id);
   },
   onPlay: openLinkOnStage,
-  onOp: (op) => client?.send({ type: 'remote:links-op', op }),
+  onOp: (op) => {
+    client?.send({ type: 'remote:links-op', op });
+    // If the stage never answers (e.g. an old cached stage page), say so instead of failing silently.
+    clearTimeout(linksOpTimer);
+    linksOpTimer = setTimeout(() => showToast('המסך לא הגיב. רעננו את דף המסך במחשב (Ctrl+F5) ונסו שוב'), 4500);
+  },
   canEdit: () => Boolean(client?.connected),
   onBlocked: () => showToast('צריך להיות מחובר למסך כדי לערוך'),
 });
