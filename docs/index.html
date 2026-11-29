@@ -5,12 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Stage Display — תצוגת במה</title>
   <link rel="stylesheet" href="./stage.css" />
+  <link rel="stylesheet" href="./links.css" />
 </head>
 <body>
   <div id="stageRoot" class="stage-root">
     <!-- Master Background Dual Crossfade Buffers (Always underneath) -->
     <div class="layer bg-layer">
-      <img id="bgImgA" class="bg-img active" src="./assets/default-master-bg.svg" alt="" decoding="async" />
+      <img id="bgImgA" class="bg-img active" src="./assets/default-bg-19kislev.jpg" alt="" decoding="async" />
       <img id="bgImgB" class="bg-img" alt="" decoding="async" />
     </div>
 
@@ -29,9 +30,48 @@
       <video id="stageVideo" class="stage-video" playsinline preload="auto"></video>
     </div>
 
+    <!-- Links Layer: YouTube embed / web page iframe (fullscreen) -->
+    <div id="linkLayer" class="layer link-layer">
+      <iframe id="linkFrame" class="link-frame" title="link" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
+      <div id="linkFallback" class="link-fallback hidden">
+        <div class="link-fallback-card">
+          <div id="linkFallbackTitle" class="link-fallback-title"></div>
+          <div class="link-fallback-note">האתר הזה לא מאפשר הצגה בתוך המסך. לחצו כדי לפתוח אותו בחלון נפרד (ואז F11 למסך מלא).</div>
+          <button id="linkFallbackBtn" class="link-fallback-btn" type="button">פתח בחלון חדש</button>
+        </div>
+      </div>
+      <button id="linkOpenExternal" class="link-chip hidden" type="button" title="אם הדף לא נטען">לא נטען? פתח בחלון</button>
+    </div>
+
+    <!-- Links + background drawer (PC side editing; stage is the source of truth) -->
+    <button id="linksToggleBtn" class="links-toggle" type="button" title="קישורים ורקע (L)">
+      <span aria-hidden="true">🔗</span><span>קישורים</span>
+    </button>
+    <aside id="linksDrawer" class="links-drawer" aria-hidden="true" aria-label="קישורים ורקע">
+      <div class="links-drawer-head">
+        <div class="links-drawer-title">קישורים ורקע</div>
+        <button id="linksCloseBtn" class="links-close" type="button" aria-label="סגור">✕</button>
+      </div>
+      <div class="links-drawer-body">
+        <div id="stageLinksRoot"></div>
+        <section class="bg-section">
+          <div class="bg-title">תמונת רקע (מה שמוצג כשאין שום תוכן)</div>
+          <div class="bg-row">
+            <label class="lk-btn lk-btn-primary" for="stageBgInput">החלף תמונת רקע</label>
+            <input id="stageBgInput" type="file" accept="image/*" hidden />
+            <button id="stageBgReset" class="lk-btn" type="button">שחזר רקע ברירת מחדל</button>
+          </div>
+        </section>
+      </div>
+    </aside>
+
     <!-- Subtle QR Pairing Card (Bottom-right, hidden cleanly via phone toggle) -->
     <aside id="qrOverlay" class="qr-overlay visible" aria-label="סריקת קוד QR לחיבור השלט">
-      <div class="qr-card">
+      <button id="qrMiniBtn" class="qr-mini" type="button" title="הצג קוד QR" aria-label="הצג קוד QR לחיבור">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M3 3h8v8H3V3zm2 2v4h4V5H5zm8-2h8v8h-8V3zm2 2v4h4V5h-4zM3 13h8v8H3v-8zm2 2v4h4v-4H5zm8-2h2v2h-2v-2zm4 0h4v2h-4v-2zm-4 4h2v4h-2v-4zm4 2h4v2h-4v-2z"/></svg>
+        <span id="qrMiniDot" class="qr-mini-dot"></span>
+      </button>
+      <div class="qr-card" id="qrCard" title="לחיצה מכווצת לכפתור קטן">
         <div class="qr-img-wrap">
           <img id="qrImage" class="qr-img" alt="QR Code" />
         </div>

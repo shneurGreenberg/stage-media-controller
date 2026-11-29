@@ -9,15 +9,8 @@ import {
 } from './db.js';
 import { convertPdfFileToSlideBlobs, convertPptxFileToSlideBlobs } from './client-converter.js';
 import { RemoteClient } from './p2p.js';
-import {
-  loadLinks,
-  saveLinks,
-  resetLinks,
-  makeLinkId,
-  normalizeUrl,
-  hostOf,
-  classifyUrl,
-} from './links.js';
+import { loadLinksCache, saveLinksCache } from './links.js';
+import { createLinksPanel } from './links-ui.js';
 
 // DOM references
 const connDot = document.getElementById('connDot');
@@ -99,12 +92,8 @@ const toastEl = document.getElementById('toast');
 const countLinks = document.getElementById('countLinks');
 const uploadBar = document.getElementById('uploadBar');
 const linksPanel = document.getElementById('linksPanel');
-const linksList = document.getElementById('linksList');
-const linkAddForm = document.getElementById('linkAddForm');
-const linkUrlInput = document.getElementById('linkUrlInput');
-const linkTitleInput = document.getElementById('linkTitleInput');
-const linkWindowInput = document.getElementById('linkWindowInput');
-const linksResetBtn = document.getElementById('linksResetBtn');
+const linksRoot = document.getElementById('linksRoot');
+const linksHint = document.getElementById('linksHint');
 
 // App state
 let sessionId = null;
@@ -112,7 +101,8 @@ let client = null;
 let activeTab = 'decks';
 let library = { activeBackgroundId: null, backgrounds: [], images: [], videos: [], audios: [], decks: [] };
 let stageState = null;
-let links = loadLinks();
+let links = loadLinksCache();
+let bgSyncPending = false;
 const stageCachedAssets = new Set();
 let preview = null; // { type: 'deck'|'image'|'video', itemId, slideIndex }
 let isScrubbingVideo = false;
@@ -207,15 +197,12 @@ function connectToSession(code) {
       if (status === 'connected') {
         connDot.className = 'conn-dot online';
         connSubtitle.textContent = 'מסך הבמה מחובר בזמן אמת (P2P)';
-        // Sync active Master Background automatically if set in local library
-        if (library.activeBackgroundId) {
-          const bg = library.backgrounds.find((b) => b.id === library.activeBackgroundId);
-          if (bg) {
-            const ok = await ensureAssetOnStage(bg.assetId, 'רקע ראשי', false);
-            if (ok) client.send({ type: 'remote:set-background', assetId: bg.assetId });
-          }
-        }
+        // Ask the stage for the links list; push our background only if the stage has no explicit choice yet.
+        bgSyncPending = true;
+        client.send({ type: 'remote:links-request' });
+        renderLinks();
       } else if (status === 'reconnecting') {
+        renderLinks();
         connDot.className = 'conn-dot warn';
         const reasons = {
           'peer-unavailable': 'המסך עדיין לא נמצא. ודאו שדף המסך פתוח (אפשר לרענן אותו)',
@@ -234,8 +221,21 @@ function connectToSession(code) {
       }
     },
     onMessage: (msg) => {
-      if (msg.type === 'state:sync' && msg.state) {
+      if (msg.type === 'links:sync' && Array.isArray(msg.links)) {
+        links = msg.links;
+        saveLinksCache(links);
+        renderLinks();
+      } else if (msg.type === 'state:sync' && msg.state) {
         stageState = msg.state;
+        if (bgSyncPending) {
+          bgSyncPending = false;
+          const bg = library.backgrounds.find((b) => b.id === library.activeBackgroundId);
+          if (bg && !stageState.bgLocked) {
+            ensureAssetOnStage(bg.assetId, 'רקע ראשי', false).then((ok) => {
+              if (ok) client.send({ type: 'remote:set-background', assetId: bg.assetId });
+            });
+          }
+        }
         if (Array.isArray(msg.state.cachedAssetIds)) {
           msg.state.cachedAssetIds.forEach((id) => stageCachedAssets.add(id));
         }
@@ -818,11 +818,7 @@ async function deleteItem(category, id, title) {
   showToast('הפריט נמחק');
 }
 
-// --- Links / playlist ---
-function linkIcon(kind) {
-  return kind === 'youtube' ? '▶️' : kind === 'video' ? '🎞️' : '🌐';
-}
-
+// --- Links / playlist (stage is the source of truth; edits go through the stage) ---
 function openLinkOnStage(item) {
   if (!client?.connected) {
     showToast('לא מחובר למסך');
@@ -838,127 +834,25 @@ function openLinkOnStage(item) {
   showToast('נשלח למסך');
 }
 
-function moveLink(index, delta) {
-  const j = index + delta;
-  if (j < 0 || j >= links.length) return;
-  [links[index], links[j]] = [links[j], links[index]];
-  saveLinks(links);
-  renderLinks();
-}
+linksRoot.classList.add('lk-phone');
+const linksUi = createLinksPanel(linksRoot, {
+  getLinks: () => links,
+  isLive: (item) => {
+    const v = stageState?.visual;
+    return Boolean(v && (v.type === 'link' || v.type === 'video') && v.itemId === item.id);
+  },
+  onPlay: openLinkOnStage,
+  onOp: (op) => client?.send({ type: 'remote:links-op', op }),
+  canEdit: () => Boolean(client?.connected),
+  onBlocked: () => showToast('צריך להיות מחובר למסך כדי לערוך'),
+});
 
 function renderLinks() {
   countLinks.textContent = String(links.length);
   if (activeTab !== 'links') return;
-  linksList.innerHTML = '';
-  const liveVis = stageState?.visual;
-  links.forEach((item, index) => {
-    const info = classifyUrl(item.url);
-    const isLive = (liveVis?.type === 'link' || liveVis?.type === 'video') && liveVis.itemId === item.id;
-
-    const row = document.createElement('div');
-    row.className = `link-row${isLive ? ' is-live' : ''}`;
-
-    const main = document.createElement('button');
-    main.type = 'button';
-    main.className = 'link-main';
-    main.addEventListener('click', () => openLinkOnStage(item));
-
-    const icon = document.createElement('span');
-    icon.className = 'link-icon';
-    icon.textContent = linkIcon(info.kind);
-    const text = document.createElement('span');
-    text.className = 'link-text';
-    const title = document.createElement('span');
-    title.className = 'link-title';
-    title.dir = 'auto';
-    title.textContent = item.title || item.url;
-    const sub = document.createElement('span');
-    sub.className = 'link-sub';
-    sub.textContent = hostOf(item.url);
-    if (item.mode === 'window') {
-      const badge = document.createElement('span');
-      badge.className = 'link-badge';
-      badge.textContent = 'חלון נפרד';
-      sub.appendChild(badge);
-    }
-    if (isLive) {
-      const tag = document.createElement('span');
-      tag.className = 'link-live-tag';
-      tag.textContent = 'LIVE';
-      sub.appendChild(tag);
-    }
-    text.append(title, sub);
-    main.append(icon, text);
-
-    const tools = document.createElement('div');
-    tools.className = 'link-tools';
-    const up = document.createElement('button');
-    up.type = 'button';
-    up.className = 'link-tool-btn';
-    up.textContent = '▲';
-    up.setAttribute('aria-label', 'הזז למעלה');
-    up.disabled = index === 0;
-    up.addEventListener('click', () => moveLink(index, -1));
-    const down = document.createElement('button');
-    down.type = 'button';
-    down.className = 'link-tool-btn';
-    down.textContent = '▼';
-    down.setAttribute('aria-label', 'הזז למטה');
-    down.disabled = index === links.length - 1;
-    down.addEventListener('click', () => moveLink(index, 1));
-    const del = document.createElement('button');
-    del.type = 'button';
-    del.className = 'link-tool-btn link-tool-del';
-    del.textContent = '✕';
-    del.setAttribute('aria-label', 'מחק');
-    del.addEventListener('click', () => {
-      if (!confirm(`להסיר מהרשימה: "${item.title || item.url}"?`)) return;
-      links.splice(index, 1);
-      saveLinks(links);
-      renderLinks();
-    });
-    tools.append(up, down, del);
-
-    row.append(main, tools);
-    linksList.appendChild(row);
-  });
-  if (!links.length) {
-    const empty = document.createElement('div');
-    empty.className = 'link-sub';
-    empty.style.padding = '16px';
-    empty.textContent = 'הרשימה ריקה. הוסיפו קישור למעלה.';
-    linksList.appendChild(empty);
-  }
+  linksHint.classList.toggle('hidden', Boolean(client?.connected));
+  linksUi.render();
 }
-
-linkAddForm.addEventListener('submit', (e) => {
-  e.preventDefault();
-  const url = normalizeUrl(linkUrlInput.value);
-  if (!url) {
-    showToast('קישור לא תקין');
-    return;
-  }
-  const info = classifyUrl(url);
-  links.push({
-    id: makeLinkId(),
-    title: linkTitleInput.value.trim() || hostOf(url) + (info.kind === 'youtube' ? ' (YouTube)' : ''),
-    url,
-    ...(linkWindowInput.checked ? { mode: 'window' } : {}),
-  });
-  saveLinks(links);
-  linkUrlInput.value = '';
-  linkTitleInput.value = '';
-  linkWindowInput.checked = false;
-  renderLinks();
-  showToast('נוסף לרשימה');
-  requestAnimationFrame(() => linksList.lastElementChild?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
-});
-
-linksResetBtn.addEventListener('click', () => {
-  if (!confirm('לשחזר את רשימת ברירת המחדל? השינויים שלך ברשימה יימחקו.')) return;
-  links = resetLinks();
-  renderLinks();
-});
 
 // --- Render Library Grid ---
 async function renderLibrary() {
@@ -1155,11 +1049,15 @@ async function renderLibrary() {
   if (activeTab === 'backgrounds') {
     const items = [
       ...library.backgrounds,
-      { id: 'default', title: 'רקע ברירת מחדל (סטודיו כהה)', assetId: null, url: './assets/default-master-bg.svg', isDefault: true },
+      { id: 'default', title: 'רקע ברירת מחדל (סטודיו כהה)', assetId: null, url: './assets/default-bg-19kislev.jpg', isDefault: true },
     ];
+    const stageBgId = stageState ? stageState.masterBackgroundAssetId : (library.backgrounds.find((b) => b.id === library.activeBackgroundId)?.assetId || null);
+    if (stageBgId && !library.backgrounds.some((b) => b.assetId === stageBgId)) {
+      items.unshift({ id: 'pc-custom', title: 'רקע שנבחר מהמחשב', assetId: null, isPcCustom: true });
+    }
     for (const bg of items) {
-      const isActive = (bg.isDefault && !library.activeBackgroundId) || (!bg.isDefault && library.activeBackgroundId === bg.id);
-      const url = bg.isDefault ? bg.url : await getObjectUrl(bg.assetId);
+      const isActive = bg.isPcCustom ? true : (bg.isDefault && !stageBgId) || (!bg.isDefault && bg.assetId === stageBgId);
+      const url = bg.isDefault ? bg.url : bg.isPcCustom ? null : await getObjectUrl(bg.assetId);
       const card = document.createElement('div');
       card.className = 'media-card';
       if (isActive) card.classList.add('is-active-bg');
@@ -1174,7 +1072,7 @@ async function renderLibrary() {
       body.innerHTML = `<div class="card-meta"><div class="card-title"></div><div class="card-sub">${isActive ? 'מוגדר כרקע הראשי' : 'לחץ להגדרה כרקע ראשי'}</div></div>`;
       body.querySelector('.card-title').textContent = bg.title;
 
-      if (!bg.isDefault) {
+      if (!bg.isDefault && !bg.isPcCustom) {
         const delBtn = document.createElement('button');
         delBtn.className = 'card-del-btn';
         delBtn.type = 'button';

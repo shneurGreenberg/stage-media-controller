@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#0b1120" />
   <title>שלט במה — Mobile Remote</title>
   <link rel="stylesheet" href="./remote.css" />
+  <link rel="stylesheet" href="./links.css" />
 </head>
 <body>
   <div class="app-shell">
@@ -199,16 +200,8 @@
 
       <!-- Links / Playlist panel (shown only in the "קישורים" tab) -->
       <section id="linksPanel" class="links-panel hidden" aria-label="רשימת קישורים">
-        <form id="linkAddForm" class="link-add-form" autocomplete="off">
-          <input id="linkUrlInput" class="link-input" type="text" inputmode="url" autocapitalize="off" spellcheck="false" placeholder="הדבק קישור (YouTube, mp4, אתר)" required />
-          <input id="linkTitleInput" class="link-input" type="text" placeholder="שם (לא חובה)" />
-          <div class="link-add-row">
-            <label class="link-window-check"><input id="linkWindowInput" type="checkbox" /> לפתוח בחלון נפרד</label>
-            <button class="btn btn-primary" type="submit">+ הוסף לרשימה</button>
-          </div>
-        </form>
-        <div id="linksList" class="links-list"></div>
-        <button id="linksResetBtn" class="btn btn-ghost link-reset" type="button">שחזר רשימת ברירת מחדל</button>
+        <div id="linksHint" class="links-hint hidden">לא מחובר למסך: מוצגת הרשימה האחרונה. אפשר לערוך רק כשמחוברים.</div>
+        <div id="linksRoot"></div>
       </section>
 
       <!-- Library Items Grid -->

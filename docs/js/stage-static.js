@@ -1,8 +1,9 @@
 import { StageHost, makeSessionCode } from './p2p.js';
-import { putBlob, getObjectUrl, listBlobIds } from './db.js';
-import { classifyUrl, youtubeEmbedUrl, isFrameBlockedHost } from './links.js';
+import { putBlob, getObjectUrl, listBlobIds, deleteBlob } from './db.js';
+import { classifyUrl, youtubeEmbedUrl, isFrameBlockedHost, loadStageLinks, saveStageLinks, applyLinksOp } from './links.js';
+import { createLinksPanel } from './links-ui.js';
 
-const DEFAULT_BG_URL = './assets/default-master-bg.svg';
+const DEFAULT_BG_URL = './assets/default-bg-19kislev.jpg';
 
 // DOM elements
 const bgImgA = document.getElementById('bgImgA');
@@ -29,6 +30,13 @@ const linkFallback = document.getElementById('linkFallback');
 const linkFallbackTitle = document.getElementById('linkFallbackTitle');
 const linkFallbackBtn = document.getElementById('linkFallbackBtn');
 const linkOpenExternal = document.getElementById('linkOpenExternal');
+const linksToggleBtn = document.getElementById('linksToggleBtn');
+const linksDrawer = document.getElementById('linksDrawer');
+const linksCloseBtn = document.getElementById('linksCloseBtn');
+const stageLinksRoot = document.getElementById('stageLinksRoot');
+const stageBgInput = document.getElementById('stageBgInput');
+const stageBgReset = document.getElementById('stageBgReset');
+const BG_STORAGE_KEY = 'smc_stage_bg';
 
 // Runtime state
 const cachedAssetIds = new Set();
@@ -52,6 +60,7 @@ const state = {
   stageAudioUnlocked: false,
   remoteCount: 0,
   masterBackgroundAssetId: null,
+  bgLocked: false,
   visual: {
     type: 'idle', // 'idle' | 'image' | 'video' | 'deck'
     itemId: null,
@@ -153,13 +162,22 @@ unlockBanner.addEventListener('click', (e) => {
   unlockStageMedia(true);
 });
 
-document.addEventListener('dblclick', () => {
+document.addEventListener('dblclick', (e) => {
+  if (e.target?.closest?.('.links-drawer')) return;
   if (!document.fullscreenElement) unlockStageMedia(true);
   else document.exitFullscreen?.().catch(() => {});
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'f' || e.key === 'F') {
+  if (e.target?.matches?.('input, textarea, select')) {
+    if (e.key === 'Escape') e.target.blur();
+    return;
+  }
+  if (e.key === 'l' || e.key === 'L') {
+    setLinksDrawer(!linksDrawer.classList.contains('open'));
+  } else if (e.key === 'Escape' && linksDrawer.classList.contains('open')) {
+    setLinksDrawer(false);
+  } else if (e.key === 'f' || e.key === 'F') {
     if (!document.fullscreenElement) unlockStageMedia(true);
     else document.exitFullscreen?.().catch(() => {});
   } else if (e.key === 'q' || e.key === 'Q') {
@@ -489,11 +507,114 @@ bgAudio.addEventListener('ended', () => {
   }
 });
 
+// --- Links store (stage = source of truth, synced to phones) ---
+const linksStore = loadStageLinks();
+
+async function openLink(msg) {
+  if (!showLink(msg)) return;
+  if (state.visual.linkKind === 'video') {
+    // Direct video file: reuse the native video element (controls on the phone keep working).
+    linkLayer.classList.remove('visible');
+    state.visual.type = 'video';
+    state.visual.playing = true;
+    await startVideoSource(`url:${msg.url}`, msg.url);
+  } else {
+    broadcastState();
+  }
+}
+
+function applyLinksOpAndBroadcast(op) {
+  if (!applyLinksOp(linksStore, op)) return;
+  saveStageLinks(linksStore);
+  linksPanel.render();
+  host?.broadcast({ type: 'links:sync', links: linksStore.links });
+}
+
+const linksPanel = createLinksPanel(stageLinksRoot, {
+  getLinks: () => linksStore.links,
+  isLive: (item) => state.visual.itemId === item.id && (state.visual.type === 'link' || state.visual.type === 'video'),
+  onPlay: (item) => {
+    setLinksDrawer(false);
+    openLink({ itemId: item.id, title: item.title, url: item.url, mode: item.mode || 'auto' });
+  },
+  onOp: applyLinksOpAndBroadcast,
+});
+
+function setLinksDrawer(open) {
+  linksDrawer.classList.toggle('open', open);
+  linksDrawer.setAttribute('aria-hidden', String(!open));
+  if (open) linksPanel.render();
+}
+linksToggleBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setLinksDrawer(!linksDrawer.classList.contains('open'));
+});
+linksCloseBtn.addEventListener('click', () => setLinksDrawer(false));
+
+// --- Default / custom background (persisted on the stage) ---
+function persistStageBackground() {
+  try {
+    // 'default' marks an explicit choice of the built-in background, so a reconnecting phone does not override it.
+    localStorage.setItem(BG_STORAGE_KEY, state.masterBackgroundAssetId || 'default');
+    state.bgLocked = true;
+  } catch {
+    // ignore
+  }
+}
+
+stageBgInput.addEventListener('change', async () => {
+  const file = stageBgInput.files?.[0];
+  stageBgInput.value = '';
+  if (!file || !file.type.startsWith('image/')) return;
+  const prev = state.masterBackgroundAssetId;
+  const assetId = `stagebg_${Date.now().toString(36)}`;
+  await putBlob(assetId, file);
+  cachedAssetIds.add(assetId);
+  await setMasterBackground(assetId);
+  persistStageBackground();
+  if (prev && prev.startsWith('stagebg_') && prev !== assetId) {
+    cachedAssetIds.delete(prev);
+    deleteBlob(prev).catch(() => {});
+  }
+  broadcastState();
+});
+
+stageBgReset.addEventListener('click', async () => {
+  await setMasterBackground(null);
+  persistStageBackground();
+  broadcastState();
+});
+
+// --- YouTube: return to the background when the video ends ---
+linkFrame.addEventListener('load', () => {
+  if (state.visual.type !== 'link' || state.visual.linkKind !== 'youtube') return;
+  try {
+    linkFrame.contentWindow?.postMessage(JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }), '*');
+  } catch {
+    // ignore
+  }
+});
+window.addEventListener('message', (ev) => {
+  let originHost = '';
+  try { originHost = new URL(ev.origin).hostname; } catch { return; }
+  if (!/(^|\.)youtube(-nocookie)?\.com$/.test(originHost)) return;
+  let data = ev.data;
+  if (typeof data === 'string') {
+    try { data = JSON.parse(data); } catch { return; }
+  }
+  const ended = data?.event === 'onStateChange' && data.info === 0;
+  const infoEnded = data?.event === 'infoDelivery' && data.info?.playerState === 0;
+  if ((ended || infoEnded) && state.visual.type === 'link' && state.visual.linkKind === 'youtube') {
+    clearVisualToBackground();
+  }
+});
+
 // --- Handle Incoming Commands from Mobile Remote ---
 async function handleCommand(msg, conn) {
   switch (msg.type) {
     case 'remote:joined':
       broadcastState(conn);
+      conn?.send({ type: 'links:sync', links: linksStore.links });
       break;
 
     case 'remote:toggle-qr':
@@ -504,6 +625,7 @@ async function handleCommand(msg, conn) {
 
     case 'remote:set-background':
       await setMasterBackground(msg.assetId || null);
+      persistStageBackground();
       broadcastState();
       break;
 
@@ -530,20 +652,17 @@ async function handleCommand(msg, conn) {
       break;
     }
 
-    case 'remote:open-link': {
-      if (showLink(msg)) {
-        if (state.visual.linkKind === 'video') {
-          // Direct video file: reuse the native video element (controls on the phone keep working).
-          linkLayer.classList.remove('visible');
-          state.visual.type = 'video';
-          state.visual.playing = true;
-          await startVideoSource(`url:${msg.url}`, msg.url);
-        } else {
-          broadcastState();
-        }
-      }
+    case 'remote:open-link':
+      await openLink(msg);
       break;
-    }
+
+    case 'remote:links-op':
+      applyLinksOpAndBroadcast(msg.op);
+      break;
+
+    case 'remote:links-request':
+      conn?.send({ type: 'links:sync', links: linksStore.links });
+      break;
 
     case 'remote:clear-visual':
       clearVisualToBackground();
@@ -637,6 +756,12 @@ async function handleCommand(msg, conn) {
 async function init() {
   const existingIds = await listBlobIds().catch(() => []);
   existingIds.forEach((id) => cachedAssetIds.add(id));
+
+  const savedBg = (() => { try { return localStorage.getItem(BG_STORAGE_KEY); } catch { return null; } })();
+  if (savedBg) state.bgLocked = true;
+  if (savedBg && savedBg !== 'default' && existingIds.includes(savedBg)) {
+    await setMasterBackground(savedBg);
+  }
 
   state.sessionId = getSessionId();
   const url = new URL(window.location.href);

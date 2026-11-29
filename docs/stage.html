@@ -5,12 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Stage Display — תצוגת במה</title>
   <link rel="stylesheet" href="./stage.css" />
+  <link rel="stylesheet" href="./links.css" />
 </head>
 <body>
   <div id="stageRoot" class="stage-root">
     <!-- Master Background Dual Crossfade Buffers (Always underneath) -->
     <div class="layer bg-layer">
-      <img id="bgImgA" class="bg-img active" src="./assets/default-master-bg.svg" alt="" decoding="async" />
+      <img id="bgImgA" class="bg-img active" src="./assets/default-bg-19kislev.jpg" alt="" decoding="async" />
       <img id="bgImgB" class="bg-img" alt="" decoding="async" />
     </div>
 
@@ -41,6 +42,28 @@
       </div>
       <button id="linkOpenExternal" class="link-chip hidden" type="button" title="אם הדף לא נטען">לא נטען? פתח בחלון</button>
     </div>
+
+    <!-- Links + background drawer (PC side editing; stage is the source of truth) -->
+    <button id="linksToggleBtn" class="links-toggle" type="button" title="קישורים ורקע (L)">
+      <span aria-hidden="true">🔗</span><span>קישורים</span>
+    </button>
+    <aside id="linksDrawer" class="links-drawer" aria-hidden="true" aria-label="קישורים ורקע">
+      <div class="links-drawer-head">
+        <div class="links-drawer-title">קישורים ורקע</div>
+        <button id="linksCloseBtn" class="links-close" type="button" aria-label="סגור">✕</button>
+      </div>
+      <div class="links-drawer-body">
+        <div id="stageLinksRoot"></div>
+        <section class="bg-section">
+          <div class="bg-title">תמונת רקע (מה שמוצג כשאין שום תוכן)</div>
+          <div class="bg-row">
+            <label class="lk-btn lk-btn-primary" for="stageBgInput">החלף תמונת רקע</label>
+            <input id="stageBgInput" type="file" accept="image/*" hidden />
+            <button id="stageBgReset" class="lk-btn" type="button">שחזר רקע ברירת מחדל</button>
+          </div>
+        </section>
+      </div>
+    </aside>
 
     <!-- Subtle QR Pairing Card (Bottom-right, hidden cleanly via phone toggle) -->
     <aside id="qrOverlay" class="qr-overlay visible" aria-label="סריקת קוד QR לחיבור השלט">
