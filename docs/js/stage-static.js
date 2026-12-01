@@ -1,9 +1,9 @@
 import { StageHost, makeSessionCode } from './p2p.js';
-import { putBlob, getObjectUrl, listBlobIds, deleteBlob } from './db.js';
+import { putBlob, getObjectUrl, listBlobIds, deleteBlob, clearAllData } from './db.js';
 import { classifyUrl, youtubeEmbedUrl, isFrameBlockedHost, loadStageLinks, saveStageLinks, applyLinksOp } from './links.js';
 import { createLinksPanel } from './links-ui.js';
 
-const DEFAULT_BG_URL = './assets/default-bg-19kislev.jpg';
+const DEFAULT_BG_URL = './assets/default-master-bg.svg';
 
 // DOM elements
 const bgImgA = document.getElementById('bgImgA');
@@ -49,6 +49,7 @@ let currentAudioAssetId = null;
 let fadeOutAnimFrame = null;
 let duckingForVideo = false;
 let videoStopTimer = null;
+let linkClearTimer = null;
 let cursorHideTimer = null;
 let host = null;
 let currentLinkUrl = null;
@@ -242,10 +243,41 @@ async function setMasterBackground(assetId) {
   });
 }
 
+// --- Mutually Exclusive Visual Layer Stopper (Prevents overlapping video / YouTube / slides) ---
+function stopAllVisuals(except = null) {
+  if (except !== 'visual') {
+    visualStage.classList.remove('visible');
+    currentSlideAssetId = null;
+  }
+  if (except !== 'video') {
+    clearTimeout(videoStopTimer);
+    videoStopTimer = null;
+    videoLayer.classList.remove('visible');
+    if (stageVideo.src || !stageVideo.paused) {
+      stageVideo.pause();
+      stageVideo.removeAttribute('src');
+      stageVideo.load();
+    }
+    currentVideoAssetId = null;
+  }
+  if (except !== 'link') {
+    clearTimeout(linkClearTimer);
+    linkClearTimer = null;
+    linkLayer.classList.remove('visible');
+    linkFallback.classList.add('hidden');
+    linkOpenExternal.classList.add('hidden');
+    currentLinkUrl = null;
+    ytReset();
+    if (linkFrame.src && linkFrame.src !== 'about:blank') {
+      linkFrame.src = 'about:blank';
+    }
+  }
+}
+
 // --- Smooth Image / Slide Crossfade ---
 async function showVisualAsset(assetId) {
   if (!assetId) return;
-  hideVideoLayer();
+  stopAllVisuals('visual');
   if (assetId === currentSlideAssetId && visualStage.classList.contains('visible')) return;
 
   const url = await getObjectUrl(assetId);
@@ -358,15 +390,15 @@ document.addEventListener('keydown', onStageGesture, { capture: true, passive: t
 
 // --- Links (YouTube / web pages) ---
 function hideLinkLayer() {
+  clearTimeout(linkClearTimer);
+  linkClearTimer = null;
   if (!linkLayer.classList.contains('visible') && !currentLinkUrl) return;
   linkLayer.classList.remove('visible');
   linkFallback.classList.add('hidden');
   linkOpenExternal.classList.add('hidden');
   currentLinkUrl = null;
   ytReset();
-  setTimeout(() => {
-    if (!linkLayer.classList.contains('visible')) linkFrame.src = 'about:blank';
-  }, 400);
+  linkFrame.src = 'about:blank';
 }
 
 function openExternalWindow(url) {
@@ -382,10 +414,8 @@ function showLink(msg) {
   const url = String(msg.url || '');
   if (!/^https?:\/\//i.test(url)) return false;
   duckBackgroundMusic();
-  hideVisualLayer();
-  hideVideoLayer();
-  hideLinkLayer();
-  clearTimeout(videoStopTimer);
+  // Immediately stop EVERY active visual layer (including any playing MP4 or previous YouTube)
+  stopAllVisuals(null);
   const info = classifyUrl(url);
   currentLinkUrl = url;
   linkFallback.classList.add('hidden');
@@ -428,8 +458,8 @@ function showLink(msg) {
     linkNote: note,
     slideIndex: 0,
     slideCount: 0,
-    playing: false,
-    currentTime: 0,
+    playing: info.kind === 'youtube',
+    currentTime: info.start || 0,
     duration: 0,
     muted: false,
     volume: 1,
@@ -464,8 +494,7 @@ qrCard.addEventListener('click', () => {
 });
 
 function clearVisualToBackground() {
-  hideVisualLayer();
-  hideVideoLayer();
+  stopAllVisuals(null);
   state.visual = {
     type: 'idle',
     itemId: null,
@@ -484,18 +513,7 @@ function clearVisualToBackground() {
 
 // --- Smooth Video Playback ---
 function hideVideoLayer() {
-  hideLinkLayer();
-  clearTimeout(videoStopTimer);
-  if (!videoLayer.classList.contains('visible') && !stageVideo.src) return;
-  videoLayer.classList.remove('visible');
-  videoStopTimer = setTimeout(() => {
-    if (!videoLayer.classList.contains('visible')) {
-      stageVideo.pause();
-      stageVideo.removeAttribute('src');
-      stageVideo.load();
-      currentVideoAssetId = null;
-    }
-  }, 520);
+  stopAllVisuals('visual');
 }
 
 async function startVideoAsset(assetId) {
@@ -506,9 +524,7 @@ async function startVideoAsset(assetId) {
 
 async function startVideoSource(key, url) {
   duckBackgroundMusic();
-  clearTimeout(videoStopTimer);
-  hideVisualLayer();
-  hideLinkLayer();
+  stopAllVisuals('video');
 
   if (currentVideoAssetId !== key) {
     currentVideoAssetId = key;
@@ -752,13 +768,36 @@ window.addEventListener('message', (ev) => {
     return;
   }
   if (!ytIsLive()) return;
-  // Track player state / mute / volume so the phone can show and control sound.
+  // Track player state / playback progress / mute / volume so the phone gets full video controls.
   let changed = false;
+  let progressChanged = false;
   const info = data?.info;
-  if (data?.event === 'onStateChange' && typeof info === 'number') ytPlayerState = info;
+  if (data?.event === 'onStateChange' && typeof info === 'number') {
+    ytPlayerState = info;
+    const isPlaying = info === 1;
+    if (state.visual.playing !== isPlaying) {
+      state.visual.playing = isPlaying;
+      changed = true;
+    }
+  }
   if (data?.event === 'infoDelivery' && info && typeof info === 'object') {
-    if (typeof info.playerState === 'number') ytPlayerState = info.playerState;
+    if (typeof info.playerState === 'number') {
+      ytPlayerState = info.playerState;
+      const isPlaying = info.playerState === 1;
+      if (state.visual.playing !== isPlaying) {
+        state.visual.playing = isPlaying;
+        changed = true;
+      }
+    }
     if (info.videoData?.errorCode) ytHasError = true;
+    if (typeof info.currentTime === 'number' && Number.isFinite(info.currentTime)) {
+      state.visual.currentTime = info.currentTime;
+      progressChanged = true;
+    }
+    if (typeof info.duration === 'number' && Number.isFinite(info.duration) && info.duration > 0) {
+      state.visual.duration = info.duration;
+      progressChanged = true;
+    }
     if (typeof info.muted === 'boolean' && state.visual.ytMuted !== info.muted) {
       state.visual.ytMuted = info.muted;
       changed = true;
@@ -775,6 +814,14 @@ window.addEventListener('message', (ev) => {
       ytAutoUnmuteTries += 1;
       ytUnmute();
     }
+  }
+  if (progressChanged) {
+    host?.broadcast({
+      type: 'stage:video-progress',
+      currentTime: state.visual.currentTime || 0,
+      duration: state.visual.duration || 0,
+      playing: Boolean(state.visual.playing),
+    });
   }
   if (changed) broadcastState();
 });
@@ -840,7 +887,30 @@ async function handleCommand(msg, conn) {
 
     case 'remote:yt-control': {
       if (!ytIsLive()) break;
-      if (msg.action === 'unmute') {
+      if (msg.action === 'play') {
+        ytCommand('playVideo');
+        state.visual.playing = true;
+      } else if (msg.action === 'pause') {
+        ytCommand('pauseVideo');
+        state.visual.playing = false;
+      } else if (msg.action === 'toggle') {
+        if (state.visual.playing) {
+          ytCommand('pauseVideo');
+          state.visual.playing = false;
+        } else {
+          ytCommand('playVideo');
+          state.visual.playing = true;
+        }
+      } else if (msg.action === 'restart') {
+        ytCommand('seekTo', [0, true]);
+        ytCommand('playVideo');
+        state.visual.currentTime = 0;
+        state.visual.playing = true;
+      } else if (msg.action === 'seek' && Number.isFinite(Number(msg.value))) {
+        const sec = Math.max(0, Number(msg.value));
+        ytCommand('seekTo', [sec, true]);
+        state.visual.currentTime = sec;
+      } else if (msg.action === 'unmute') {
         ytUserMuted = false;
         ytUnmute();
         ytCommand('playVideo');
@@ -854,6 +924,50 @@ async function handleCommand(msg, conn) {
         state.visual.ytVolume = ytVolume;
         if (ytVolume > 0) { ytUserMuted = false; ytCommand('unMute'); state.visual.ytMuted = false; }
       }
+      broadcastState();
+      break;
+    }
+
+    case 'remote:reset-all': {
+      stopAllVisuals(null);
+      cancelAudioFade();
+      bgAudio.pause();
+      bgAudio.removeAttribute('src');
+      currentAudioAssetId = null;
+      state.audio = {
+        itemId: null,
+        title: '',
+        assetId: null,
+        playing: false,
+        volume: 0.75,
+        loop: true,
+        currentTime: 0,
+        duration: 0,
+        fadingOut: false,
+        pausedByVideo: false,
+      };
+      state.visual = {
+        type: 'idle',
+        itemId: null,
+        title: '',
+        assetId: null,
+        slideIndex: 0,
+        slideCount: 0,
+        playing: false,
+        currentTime: 0,
+        duration: 0,
+        muted: false,
+        volume: 1,
+      };
+      applyLinksOp(linksStore, { op: 'clear-all' });
+      saveStageLinks(linksStore);
+      linksPanel.render();
+      try { localStorage.removeItem(BG_STORAGE_KEY); } catch {}
+      state.bgLocked = false;
+      cachedAssetIds.clear();
+      await clearAllData().catch(() => {});
+      await setMasterBackground(null);
+      host?.broadcast({ type: 'links:sync', links: linksStore.links });
       broadcastState();
       break;
     }
@@ -976,17 +1090,25 @@ async function init() {
     window.history.replaceState({}, '', url.toString());
   }
 
-  const remoteUrl = new URL(`./remote.html?session=${encodeURIComponent(state.sessionId)}`, window.location.href).href;
-  const shortDisplay = `${window.location.host}${new URL('./remote.html', window.location.href).pathname}`;
-
-  qrCodeText.textContent = state.sessionId;
-  qrUrlText.textContent = shortDisplay;
-  renderQrCode(remoteUrl);
+  function updateQrWithBroker(brokerIndex = 0) {
+    const remoteUrl = new URL(
+      `./remote.html?session=${encodeURIComponent(state.sessionId)}&b=${brokerIndex}`,
+      window.location.href
+    ).href;
+    const shortDisplay = `${window.location.host}${new URL('./remote.html', window.location.href).pathname}`;
+    qrCodeText.textContent = state.sessionId;
+    qrUrlText.textContent = shortDisplay;
+    renderQrCode(remoteUrl);
+  }
+  updateQrWithBroker(0);
 
   host = new StageHost(state.sessionId, {
-    onStatusChange: (status) => {
-      if (status === 'ready' && state.remoteCount === 0) {
-        qrStatusPill.textContent = 'מוכן — סרקו לחיבור השלט';
+    onStatusChange: (status, info) => {
+      if (status === 'ready') {
+        if (typeof info?.brokerIndex === 'number') updateQrWithBroker(info.brokerIndex);
+        if (state.remoteCount === 0) {
+          qrStatusPill.textContent = 'מוכן — סרקו לחיבור השלט';
+        }
       } else if (status === 'reconnecting') {
         qrStatusPill.textContent = 'מתחבר מחדש...';
       }

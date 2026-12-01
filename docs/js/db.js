@@ -144,3 +144,18 @@ export function makeId(prefix = 'item') {
   const rand = Math.random().toString(36).slice(2, 8);
   return `${prefix}_${Date.now().toString(36)}_${rand}`;
 }
+
+export async function clearAllData() {
+  for (const url of objectUrlCache.values()) {
+    try { URL.revokeObjectURL(url); } catch {}
+  }
+  objectUrlCache.clear();
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(['meta', 'blobs'], 'readwrite');
+    tx.objectStore('meta').clear();
+    tx.objectStore('blobs').clear();
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}

@@ -11,10 +11,11 @@ test('docs/index.html and docs/stage.html are identical', () => {
   assert.equal(indexHtml, stageHtml);
 });
 
-test('no CDN script/stylesheet links exist in docs/*.html (100% self-hosted)', () => {
+test('no CDN links or blocked PeerJS scripts exist in docs/*.html', () => {
   for (const name of ['index.html', 'stage.html', 'remote.html']) {
     const html = fs.readFileSync(path.join(DOCS_DIR, name), 'utf8');
     assert.equal(/<(script|link)[^>]+(?:src|href)="https?:\/\//i.test(html), false, `${name} contains CDN link`);
+    assert.equal(html.includes('peerjs'), false, `${name} should not depend on blocked PeerJS`);
   }
 });
 
@@ -66,10 +67,30 @@ test('all getElementById() references in stage-static.js exist in docs/index.htm
   assert.deepEqual(missing, [], `Missing IDs in index.html: ${missing.join(', ')}`);
 });
 
-test('remote.html has RTL Hebrew layout and no always-visible category tab bar', () => {
+test('remote.html meets UI requirements: sticky combined dock, no search/reorder/tabs, reset all & rename', () => {
   const html = fs.readFileSync(path.join(DOCS_DIR, 'remote.html'), 'utf8');
   assert.ok(html.includes('lang="he" dir="rtl"'));
-  assert.equal(html.includes('class="category-tabs"'), false, 'Old always-visible category tabs should be removed');
-  assert.ok(html.includes('id="openAddSheetBtn"'), 'Should have unified + Add Content button');
-  assert.ok(html.includes('id="addPickerView"'), 'Should have upload category picker inside sheet');
+  assert.equal(html.includes('class="category-tabs"'), false, 'No top category tabs');
+  assert.equal(html.includes('id="searchInput"'), false, 'No search box');
+  assert.equal(html.includes('id="reorderModeBtn"'), false, 'No reorder button');
+  assert.equal(html.includes('drag-handle'), false, 'No drag dots');
+  assert.ok(html.includes('class="sticky-dock"'), 'Sticky top dock present');
+  assert.ok(html.includes('class="music-strip"'), 'Music strip integrated inside sticky top dock');
+  assert.ok(html.includes('id="renameFormView"'), 'Rename form present');
+  assert.ok(html.includes('id="resetAllBtn"'), 'Reset All option present');
+});
+
+test('remote.css disables text selection globally except inputs', () => {
+  const css = fs.readFileSync(path.join(DOCS_DIR, 'remote.css'), 'utf8');
+  assert.ok(css.includes('user-select: none'));
+  assert.ok(css.includes('user-select: text'));
+});
+
+test('stage-static.js enforces mutually exclusive visuals via stopAllVisuals', () => {
+  const js = fs.readFileSync(path.join(DOCS_DIR, 'js', 'stage-static.js'), 'utf8');
+  assert.ok(js.includes('function stopAllVisuals('));
+  assert.ok(js.includes("stopAllVisuals('visual')"));
+  assert.ok(js.includes("stopAllVisuals('video')"));
+  assert.ok(js.includes('stopAllVisuals(null)'));
+  assert.ok(js.includes("case 'remote:reset-all':"));
 });

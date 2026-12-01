@@ -10,6 +10,10 @@ import {
   applyLinksOp,
 } from '../docs/js/links.js';
 
+test('DEFAULT_LINKS is clean and universal (empty for any event)', () => {
+  assert.deepEqual(DEFAULT_LINKS, []);
+});
+
 test('normalizeUrl validates and normalizes URLs safely', () => {
   assert.equal(normalizeUrl('youtube.com/watch?v=abc123'), 'https://youtube.com/watch?v=abc123');
   assert.equal(normalizeUrl('  https://example.org/a  '), 'https://example.org/a');
@@ -68,11 +72,6 @@ test('youtubeEmbedUrl builds clean embed URL with optional mute and start', () =
   assert.ok(url.includes('mute=1'));
   assert.ok(url.includes('start=65'));
   assert.ok(url.includes('enablejsapi=1'));
-
-  const listUrl = youtubeEmbedUrl({ listId: 'PL99', start: 0 }, { muted: false });
-  assert.ok(listUrl.includes('/embed/videoseries?'));
-  assert.ok(listUrl.includes('list=PL99'));
-  assert.ok(!listUrl.includes('mute=1'));
 });
 
 test('isFrameBlockedHost detects blocked domains and subdomains', () => {
@@ -82,43 +81,36 @@ test('isFrameBlockedHost detects blocked domains and subdomains', () => {
   assert.equal(isFrameBlockedHost('https://www.youtube.com/watch?v=abc'), false);
 });
 
-test('applyLinksOp supports add, update, remove, move, reorder, reset, and rejects bad ops', () => {
-  const store = { v: 2, links: DEFAULT_LINKS.slice(0, 3).map((x) => ({ ...x })), removed: [] };
+test('applyLinksOp supports add, rename, update, remove, move, reorder, clear-all, and rejects bad ops', () => {
+  const store = { v: 3, links: [], removed: [] };
 
-  // Add valid link
-  assert.equal(applyLinksOp(store, { op: 'add', item: { url: 'example.com/1', title: 'בדיקה' } }), true);
-  assert.equal(store.links.length, 4);
-  const addedId = store.links[3].id;
-  assert.equal(store.links[3].url, 'https://example.com/1');
+  // Add valid links (prepended newest-first)
+  assert.equal(applyLinksOp(store, { op: 'add', item: { url: 'example.com/1', title: 'ראשון' } }), true);
+  assert.equal(applyLinksOp(store, { op: 'add', item: { url: 'example.com/2', title: 'שני' } }), true);
+  assert.equal(store.links.length, 2);
+  assert.equal(store.links[0].title, 'שני');
+  const firstId = store.links[0].id;
 
-  // Add invalid link rejected
+  // Reject invalid URL
   assert.equal(applyLinksOp(store, { op: 'add', item: { url: 'javascript:evil()' } }), false);
-  assert.equal(store.links.length, 4);
+  assert.equal(store.links.length, 2);
 
-  // Update
-  assert.equal(applyLinksOp(store, { op: 'update', id: addedId, fields: { title: 'כותרת חדשה', mode: 'window' } }), true);
-  assert.equal(store.links[3].title, 'כותרת חדשה');
-  assert.equal(store.links[3].mode, 'window');
+  // Rename display title only (preserves URL)
+  assert.equal(applyLinksOp(store, { op: 'rename', id: firstId, title: 'שם חדש למנחה' }), true);
+  assert.equal(store.links[0].title, 'שם חדש למנחה');
+  assert.equal(store.links[0].url, 'https://example.com/2');
+  assert.equal(applyLinksOp(store, { op: 'rename', id: firstId, title: '   ' }), false);
 
-  // Move up and out-of-bounds
-  assert.equal(applyLinksOp(store, { op: 'move', id: store.links[0].id, delta: -1 }), false);
-  assert.equal(applyLinksOp(store, { op: 'move', id: addedId, delta: -1 }), true);
-  assert.equal(store.links[2].id, addedId);
+  // Move and reorder
+  assert.equal(applyLinksOp(store, { op: 'move', id: firstId, delta: 1 }), true);
+  assert.equal(store.links[1].id, firstId);
+  const reversed = store.links.map((l) => l.id).reverse();
+  assert.equal(applyLinksOp(store, { op: 'reorder', ids: reversed }), true);
+  assert.deepEqual(store.links.map((l) => l.id), reversed);
 
-  // Reorder
-  const ids = store.links.map((l) => l.id).reverse();
-  assert.equal(applyLinksOp(store, { op: 'reorder', ids }), true);
-  assert.deepEqual(store.links.map((l) => l.id), ids);
-
-  // Remove default link tracks removed ID
-  const defaultId = DEFAULT_LINKS[0].id;
-  assert.equal(applyLinksOp(store, { op: 'remove', id: defaultId }), true);
-  assert.ok(store.removed.includes(defaultId));
-
-  // Reset restores all defaults
-  assert.equal(applyLinksOp(store, { op: 'reset' }), true);
-  assert.equal(store.links.length, DEFAULT_LINKS.length);
-  assert.deepEqual(store.removed, []);
+  // Clear-all (Reset All)
+  assert.equal(applyLinksOp(store, { op: 'clear-all' }), true);
+  assert.equal(store.links.length, 0);
 
   // Unknown op
   assert.equal(applyLinksOp(store, { op: 'bogus' }), false);

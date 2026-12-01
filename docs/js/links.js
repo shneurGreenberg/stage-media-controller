@@ -1,90 +1,12 @@
 /**
- * Links / playlist: default farbrengen list, localStorage persistence (phone controller side)
- * and URL classification (used by the stage to decide how to show a link fullscreen).
+ * Universal Links / Playlist store and URL classification (YouTube, Google Slides, direct video, web pages).
+ * Stage is the source of truth (persisted in localStorage); Mobile Remote syncs bidirectionally.
  */
 
-const STORAGE_KEY = 'smc_links_v1';
+export const DEFAULTS_VERSION = 3;
 
-export const DEFAULTS_VERSION = 2;
-
-const G_KISLEV = '19 Кислева — סרטונים';
-const G_RELEASE = 'שחרור אדמו״ר הזקן — שיעורים';
-const G_PADA = 'ניגון פדה בשלום';
-const G_ARBA = 'ניגון ארבע בבות';
-const G_MORE = 'ניגונים נוספים';
-const G_KIDS = 'סרטי ילדים';
-const G_READ = 'קריאה ומאמרים';
-
-const YT = (id, title, group, extra = {}) => ({
-  id: `yt_${id}`,
-  title,
-  group,
-  url: `https://www.youtube.com/watch?v=${id}`,
-  ...extra,
-});
-
-const PAGE = (id, title, group, url) => ({ id, title, group, url, mode: 'window' });
-
-// Preloaded list for the 19 Kislev farbrengen (collected from the Chrome tabs and tab history).
-export const DEFAULT_LINKS = [
-  YT('akFkBs0EtjY', '19 кислева — новый год хасидизма (МЕОЦ)', G_KISLEV),
-  YT('M5RytUCXp8w', '19 Кислева — Новый год хасидизма (STMEGI TV)', G_KISLEV),
-  YT('OY5cj77SOlc', 'Видео 19 Кислева (DARKEINU)', G_KISLEV),
-  YT('XL75EiPm-WY', '19 Кислева (DARKEINU)', G_KISLEV),
-  YT('dx8_l1LiX_g', 'Новый Год хасидизма — 19 Кислева (EveryJew)', G_KISLEV),
-  YT('V_DqOy1qh4E', '19 Кислева, Новый год хасидизма (Синагога Петербурга)', G_KISLEV),
-  YT('l1BiWDJ6j5Y', '19 кислева — День, когда «осветилась» и ожила Тора', G_KISLEV),
-  YT('U79w9oawHNU', '19 Кислева (א׳מעשה, детям)', G_KISLEV, { url: 'https://www.youtube.com/watch?v=U79w9oawHNU&t=529s' }),
-
-  YT('YppfPRsp2SA', 'Чему нас учит освобождение Алтер Ребе из тюрьмы?', G_RELEASE),
-  YT('snO5wWqudZU', '«Он избавил с миром» — Будущее избавление', G_RELEASE),
-  YT('BaIHVvN53Wk', 'Небольшой вопрос в тюрьме, который изменил всё', G_RELEASE),
-
-  YT('qHSJ-sQ9zaw', 'Padah Beshalom (JEM)', G_PADA),
-  YT('jni7QGwkml0', 'Нигун «Пада бешалом»', G_PADA),
-  YT('5RWYMbel1Fo', 'פדה בשלום — נמואל הרוש, מענדי ג׳רופי, שמחה פרידמן', G_PADA),
-  YT('CGAeHiuyLZs', 'פדה בשלום נפשי — הקליפ הרשמי (ג׳רופי, פרידמן, הרוש)', G_PADA),
-  YT('vqVY6U8t-d4', 'פדה בשלום — אברהם פריד ואביתר בנאי', G_PADA),
-  YT('_NUO6QbKI_c', 'פדה בשלום — מיכאל אזולאי', G_PADA),
-  YT('xa669whpDTE', 'פדה בשלום // י״ט כסלו — חג הגאולה (ניגוני חב״ד)', G_PADA),
-  YT('TjA0yqq1KZE', '"Podoh BeSholom" — RebbeDaily #1932', G_PADA),
-  PAGE('page_podo_vesholoim', 'Подо вэшолойм — текст и перевод (Habad.ru)', G_PADA, 'https://ru.chabad.org/library/article_cdo/aid/1407102'),
-
-  YT('HDrvxGTtcjE', 'ניגון ארבע בבות', G_ARBA),
-  YT('3mqtueYy56c', "ניגון ד' בבות — מתוך מופע 'צמאה' תשפ״ג", G_ARBA),
-  YT('zbnGmqVWXfI', 'ארבע בבות — אור ונעם שפייר', G_ARBA),
-  YT('xKyP-baD0xI', 'ארבע בבות — שמוליק ברגר ושרגא פראנק', G_ARBA),
-  YT('LiFgYemjeVM', 'ארבע בבות — ארבע עולמות (צמאה תשפ״ו)', G_ARBA),
-  YT('SKGSrvXpqQQ', "ד' בבות חב״ד — מקהלת שירה ודוד הלר", G_ARBA),
-  YT('lV7O2Cd9j38', 'ניגון ארבע בבות של אדמו״ר הזקן (שער הניגון)', G_ARBA),
-  YT('eYzaFwzCy0E', 'Arba Bavot — Jewish Wedding Violin Niggun', G_ARBA),
-  PAGE('page_arba_bavot', 'Нигун Четырех Врат (Арба Бавот) — Habad.ru', G_ARBA, 'https://ru.chabad.org/library/article_cdo/aid/2097076'),
-
-  YT('TBEGnslWVBc', 'Niggun Nyet Nyet Nikavo — The Lubavitcher Rebbe', G_MORE),
-  YT('V7zZwnhz_r0', 'Борис Финкельштейн — Нет, нет никого кроме Бога одного', G_MORE),
-  YT('nGk-knYTD4c', "Niggun Tzomah L'cha Nafshi — The Lubavitcher Rebbe", G_MORE),
-
-  {
-    id: 'mp4_yudtes_ep03',
-    title: 'Йуд-Тэс Кислев, серия 3 (Chabad Kids)',
-    group: G_KIDS,
-    url: 'https://chabadkidsvideos.com/v/YudTes_Kislev_Ep03_RU.mp4',
-  },
-  {
-    id: 'mp4_rebbe_teaches',
-    title: 'Ребе объясняет: Йуд-Тэс Кислев (Chabad Kids)',
-    group: G_KIDS,
-    url: 'https://chabadkidsvideos.com/v/Rebbe_Teaches_YudTesKislev_RU.mp4',
-  },
-
-  PAGE('page_new_year_hasidism', 'Что такое Новый год хасидизма — Habad.ru', G_READ, 'https://ru.chabad.org/library/article_cdo/aid/788709'),
-  PAGE(
-    'page_hayom_yom',
-    'היום יום — י״ט כסלו (חב״דפדיה)',
-    G_READ,
-    'https://chabadpedia.co.il/wiki/%D7%AA%D7%91%D7%A0%D7%99%D7%AA:%D7%94%D7%99%D7%95%D7%9D_%D7%99%D7%95%D7%9D/%D7%99%22%D7%98_%D7%9B%D7%A1%D7%9C%D7%95',
-  ),
-];
+// Clean universal default (no event-specific hardcoded links)
+export const DEFAULT_LINKS = [];
 
 // Sites known to refuse being shown inside an iframe (X-Frame-Options / CSP frame-ancestors).
 const NO_FRAME_HOSTS = ['chabad.org', 'chabadpedia.co.il', 'wikipedia.org', 'facebook.com', 'instagram.com', 'x.com', 'twitter.com'];
@@ -110,12 +32,6 @@ export function loadStageLinks() {
   }
   stored.removed = Array.isArray(stored.removed) ? stored.removed : [];
   if ((stored.v || 1) < DEFAULTS_VERSION) {
-    // New default links shipped: append the ones the user has not seen or removed.
-    const have = new Set(stored.links.map((l) => l.id));
-    const gone = new Set(stored.removed);
-    for (const d of cloneDefaults()) {
-      if (!have.has(d.id) && !gone.has(d.id)) stored.links.push(d);
-    }
     stored.v = DEFAULTS_VERSION;
     saveStageLinks(stored);
   }
@@ -152,24 +68,34 @@ export function applyLinksOp(store, op) {
       if (list.length >= MAX_LINKS) return false;
       const item = cleanItem({ ...op.item, id: makeLinkId() });
       if (!item) return false;
-      list.push(item);
+      list.unshift(item);
       return true;
     }
     case 'update': {
       const i = idx(op.id);
       if (i < 0) return false;
-      const merged = cleanItem({ ...list[i], ...op.fields, mode: op.fields && 'mode' in op.fields ? op.fields.mode : list[i].mode, id: list[i].id });
+      const merged = cleanItem({
+        ...list[i],
+        ...op.fields,
+        mode: op.fields && 'mode' in op.fields ? op.fields.mode : list[i].mode,
+        id: list[i].id,
+      });
       if (!merged) return false;
       list[i] = merged;
+      return true;
+    }
+    case 'rename': {
+      const i = idx(op.id);
+      if (i < 0) return false;
+      const nextTitle = String(op.title || '').trim().slice(0, 200);
+      if (!nextTitle) return false;
+      list[i] = { ...list[i], title: nextTitle };
       return true;
     }
     case 'remove': {
       const i = idx(op.id);
       if (i < 0) return false;
       list.splice(i, 1);
-      if (DEFAULT_LINKS.some((d) => d.id === op.id)) {
-        store.removed = Array.from(new Set([...(store.removed || []), op.id]));
-      }
       return true;
     }
     case 'move': {
@@ -196,7 +122,8 @@ export function applyLinksOp(store, op) {
       store.links = next;
       return true;
     }
-    case 'reset': {
+    case 'reset':
+    case 'clear-all': {
       store.links = cloneDefaults();
       store.removed = [];
       return true;
@@ -255,7 +182,7 @@ function parseStart(u) {
   if (!raw) return 0;
   if (/^\d+$/.test(raw)) return Number(raw);
   const m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(raw);
-  return m ? (Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0)) : 0;
+  return m ? Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0) : 0;
 }
 
 /** -> { kind: 'youtube', videoId?, listId?, start } | { kind: 'video' } | { kind: 'slides', embedUrl } | { kind: 'page' } */

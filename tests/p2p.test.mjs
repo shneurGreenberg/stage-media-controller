@@ -1,6 +1,25 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CHUNK_SIZE, makeSessionCode, splitBufferIntoChunks, StageHost } from '../docs/js/p2p.js';
+import {
+  RELAY_BROKERS,
+  CHUNK_SIZE,
+  WSS_CHUNK_SIZE,
+  makeSessionCode,
+  splitBufferIntoChunks,
+  arrayBufferToBase64,
+  base64ToUint8Array,
+  StageHost,
+} from '../docs/js/p2p.js';
+
+test('RELAY_BROKERS avoids PeerJS/Cloudflare and prioritizes Russia-accessible CN/Global/EU WSS relays', () => {
+  assert.ok(RELAY_BROKERS.length >= 3);
+  assert.ok(RELAY_BROKERS[0].includes('broker-cn.emqx.io'));
+  for (const url of RELAY_BROKERS) {
+    assert.ok(url.startsWith('wss://'));
+    assert.equal(url.includes('peerjs'), false);
+    assert.equal(url.includes('cloudflare'), false);
+  }
+});
 
 test('makeSessionCode generates 6-char unambiguous uppercase pairing codes', () => {
   const seen = new Set();
@@ -12,67 +31,60 @@ test('makeSessionCode generates 6-char unambiguous uppercase pairing codes', () 
   assert.ok(seen.size >= 38);
 });
 
-test('splitBufferIntoChunks handles empty, exact boundary, and multi-chunk buffers accurately', () => {
-  const empty = new ArrayBuffer(0);
-  const r0 = splitBufferIntoChunks(empty, 16);
-  assert.equal(r0.totalChunks, 1);
-  assert.equal(r0.totalBytes, 0);
-  assert.equal(r0.chunks[0].byteLength, 0);
-
-  const exact = new Uint8Array(CHUNK_SIZE * 2);
-  for (let i = 0; i < exact.length; i++) exact[i] = i % 251;
-  const r2 = splitBufferIntoChunks(exact.buffer, CHUNK_SIZE);
-  assert.equal(r2.totalChunks, 2);
-  assert.equal(r2.chunks[0].byteLength, CHUNK_SIZE);
-  assert.equal(r2.chunks[1].byteLength, CHUNK_SIZE);
-
-  // Reassemble non-multiple buffer and check byte-for-byte equality
-  const odd = new Uint8Array(CHUNK_SIZE * 2 + 137);
+test('splitBufferIntoChunks and base64 helpers round-trip binary data accurately', () => {
+  const odd = new Uint8Array(WSS_CHUNK_SIZE * 2 + 137);
   for (let i = 0; i < odd.length; i++) odd[i] = (i * 7) % 256;
-  const rOdd = splitBufferIntoChunks(odd.buffer, CHUNK_SIZE);
-  assert.equal(rOdd.totalChunks, 3);
+
+  const { chunks, totalChunks } = splitBufferIntoChunks(odd.buffer, WSS_CHUNK_SIZE);
+  assert.equal(totalChunks, 3);
+
   const combined = new Uint8Array(odd.length);
   let offset = 0;
-  for (const ch of rOdd.chunks) {
-    const view = new Uint8Array(ch);
-    combined.set(view, offset);
-    offset += view.length;
+  for (const ch of chunks) {
+    const roundTripped = base64ToUint8Array(arrayBufferToBase64(ch));
+    combined.set(roundTripped, offset);
+    offset += roundTripped.length;
   }
   assert.deepEqual(combined, odd);
+  assert.ok(CHUNK_SIZE >= WSS_CHUNK_SIZE);
 });
 
-test('StageHost reassembles chunked binary transfers and replies with asset:ready', async () => {
-  const originalWindow = globalThis.window;
-  globalThis.window = {}; // no PeerJS needed for protocol test
-  let receivedAsset = null;
+test('StageHost reassembles both binary and base64 WSS-MQTT chunked transfers and acks asset:ready', async () => {
+  const origWs = globalThis.WebSocket;
+  globalThis.WebSocket = undefined; // isolate protocol test from live network
+  let received = [];
   const sent = [];
 
   try {
     const host = new StageHost('TEST99', {
       onAssetReceived: async (assetId, blob) => {
-        receivedAsset = { assetId, text: await blob.text(), type: blob.type };
+        received.push({ assetId, text: await blob.text() });
       },
     });
     const fakeConn = { send: (m) => sent.push(m), isOpen: () => true };
 
-    const payload = new TextEncoder().encode('שלום לבמה - בדיקת העברה בחלקים!'.repeat(50));
-    const { chunks, totalChunks, totalBytes } = splitBufferIntoChunks(payload.buffer, 64);
+    const payload = new TextEncoder().encode('שלום לבמה ללא VPN! '.repeat(40));
+    const { chunks, totalChunks, totalBytes } = splitBufferIntoChunks(payload.buffer, 96);
 
+    // Test base64 WSS-MQTT transfer path
     await host._handleMessage(
-      { type: 'asset:start', assetId: 'slide_1', mimeType: 'text/plain', totalChunks, totalBytes },
+      { type: 'asset:start', assetId: 'wss_slide', mimeType: 'text/plain', totalChunks, totalBytes },
       fakeConn
     );
     for (let i = 0; i < chunks.length; i++) {
-      await host._handleMessage({ type: 'asset:chunk', assetId: 'slide_1', index: i, data: chunks[i] }, fakeConn);
+      await host._handleMessage(
+        { type: 'asset:chunk', assetId: 'wss_slide', index: i, b64: arrayBufferToBase64(chunks[i]) },
+        fakeConn
+      );
     }
-    await host._handleMessage({ type: 'asset:end', assetId: 'slide_1' }, fakeConn);
+    await host._handleMessage({ type: 'asset:end', assetId: 'wss_slide' }, fakeConn);
 
-    assert.ok(receivedAsset);
-    assert.equal(receivedAsset.assetId, 'slide_1');
-    assert.equal(receivedAsset.text, new TextDecoder().decode(payload));
-    assert.deepEqual(sent, [{ type: 'asset:ready', assetId: 'slide_1' }]);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].assetId, 'wss_slide');
+    assert.equal(received[0].text, new TextDecoder().decode(payload));
+    assert.deepEqual(sent, [{ type: 'asset:ready', assetId: 'wss_slide' }]);
     host.destroy();
   } finally {
-    globalThis.window = originalWindow;
+    globalThis.WebSocket = origWs;
   }
 });

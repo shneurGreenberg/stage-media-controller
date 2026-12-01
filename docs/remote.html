@@ -3,41 +3,177 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#080c16" />
+  <meta name="theme-color" content="#060a14" />
   <title>שלט במה — Stage Controller</title>
   <link rel="stylesheet" href="./remote.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Top Bar -->
-    <header class="topbar">
-      <div class="topbar-right">
-        <div class="brand-row">
+    <!-- Sticky Top Command Dock: Header + Master Background / Live + Background Music (Always pinned while scrolling!) -->
+    <header class="sticky-dock">
+      <!-- Row 1: Compact Connection & Utility Bar -->
+      <div class="dock-topbar">
+        <div class="brand-cluster">
           <span id="connBadge" class="conn-chip is-connecting" aria-live="polite">
-            <span id="connIcon" aria-hidden="true">⏳</span>
+            <span id="connIcon" class="chip-ic" aria-hidden="true"></span>
             <span id="connShortText">מתחבר</span>
           </span>
-          <h1 class="brand-title">שלט במה</h1>
           <span id="sessionBadge" class="session-badge">------</span>
         </div>
-        <div id="connSubtitle" class="conn-subtitle">מתחבר למסך הבמה...</div>
+        <div class="topbar-actions">
+          <button id="bgQuickBtn" class="icon-pill-btn" type="button" title="החלפת רקע ראשי">
+            <span class="btn-ic" data-icon="background" data-size="15"></span>
+            <span>רקע</span>
+          </button>
+          <button id="qrToggleBtn" class="icon-pill-btn" type="button" title="הצג או הסתר QR על המסך הראשי">
+            <span class="qr-pill-dot" aria-hidden="true"></span>
+            <span class="btn-ic" data-icon="qr" data-size="15"></span>
+            <span id="qrToggleLabel">QR</span>
+          </button>
+          <button id="settingsBtn" class="icon-pill-btn icon-only-btn" type="button" title="הגדרות ואיפוס" aria-label="הגדרות ואיפוס">
+            <span class="btn-ic" data-icon="settings" data-size="16"></span>
+          </button>
+        </div>
       </div>
-      <div class="topbar-actions">
-        <button id="bgQuickBtn" class="icon-pill-btn" type="button" title="החלפת תמונת רקע ראשית">
-          <span aria-hidden="true">🌄</span>
-          <span>רקע</span>
-        </button>
-        <button id="qrToggleBtn" class="icon-pill-btn" type="button" title="הצג או הסתר QR על המסך הראשי">
-          <span class="qr-pill-dot" aria-hidden="true"></span>
-          <span id="qrToggleLabel">QR</span>
-        </button>
+
+      <!-- Subtle connection/unlock notice when needed -->
+      <div id="connNotice" class="dock-notice hidden" role="status"></div>
+      <div id="stageUnlockWarn" class="dock-notice notice-warn hidden" role="alert">
+        <span class="btn-ic" data-icon="volume" data-size="15"></span>
+        <span>לחצו פעם אחת על מסך הבמה במחשב כדי לאפשר שמע ומסך מלא</span>
       </div>
+      <div id="transferBanner" class="progress-banner hidden" role="status">
+        <div class="progress-track"><div id="transferProgressFill" class="progress-fill"></div></div>
+        <span id="transferProgressText" class="progress-text">מעביר למסך...</span>
+      </div>
+
+      <!-- Row 2: Unified Live Visual + Master Background Control -->
+      <section id="liveCard" class="live-card" aria-label="שידור חי ורקע ראשי">
+        <div class="live-header">
+          <div class="live-badge-group">
+            <span id="liveBadge" class="status-badge badge-idle">
+              <span class="badge-ic" data-icon="background" data-size="13"></span>
+              <span id="liveBadgeText">רקע ראשי</span>
+            </span>
+            <span id="liveTitle" class="live-title">המסך מציג את הרקע הראשי</span>
+          </div>
+          <button id="clearToBgBtn" class="btn btn-clear" type="button" disabled>
+            <span class="btn-ic" data-icon="stop" data-size="13"></span>
+            <span>חזור לרקע</span>
+          </button>
+        </div>
+
+        <!-- Pro Presenter Controls (Live Presentation Deck) -->
+        <div id="liveDeckControls" class="live-subpanel hidden">
+          <div class="presenter-strip">
+            <div class="presenter-box presenter-current">
+              <div class="presenter-box-head">
+                <span class="presenter-tag tag-live">עכשיו על המסך</span>
+                <strong id="liveSlideCounter" class="presenter-counter">1 / 1</strong>
+              </div>
+              <div class="presenter-thumb-wrap">
+                <img id="liveSlideThumb" class="presenter-thumb" alt="השקף הנוכחי" />
+              </div>
+            </div>
+            <div class="presenter-box presenter-next">
+              <div class="presenter-box-head">
+                <span class="presenter-tag tag-next">השקף הבא</span>
+              </div>
+              <div class="presenter-thumb-wrap">
+                <img id="nextSlideThumb" class="presenter-thumb" alt="השקף הבא" />
+                <div id="nextSlideEnd" class="presenter-end hidden">סוף המצגת</div>
+              </div>
+            </div>
+          </div>
+
+          <div id="liveSpeakerNotes" class="speaker-notes hidden">
+            <div class="speaker-notes-head">
+              <span class="btn-ic" data-icon="notes" data-size="13"></span>
+              <span>הערות מנחה (בטלפון בלבד)</span>
+            </div>
+            <div id="liveSpeakerNotesText" class="speaker-notes-text"></div>
+          </div>
+
+          <div class="slide-nav-grid">
+            <button id="livePrevSlideBtn" class="btn btn-slide-nav" type="button">
+              <span class="btn-ic" data-icon="arrowRight" data-size="18"></span>
+              <span>שקף קודם</span>
+            </button>
+            <button id="liveNextSlideBtn" class="btn btn-slide-nav btn-slide-next" type="button">
+              <span>שקף הבא</span>
+              <span class="btn-ic" data-icon="arrowLeft" data-size="18"></span>
+            </button>
+          </div>
+          <button id="openLiveDeckPreviewBtn" class="btn btn-ghost btn-xs presenter-all-btn" type="button">
+            <span class="btn-ic" data-icon="grid" data-size="14"></span>
+            <span>כל השקפים וקפיצה מהירה</span>
+          </button>
+        </div>
+
+        <!-- Unified Live Video + YouTube Controls (Works for BOTH local/MP4 videos AND YouTube links!) -->
+        <div id="liveVideoControls" class="live-subpanel hidden">
+          <div class="video-scrub-row">
+            <span id="videoTimeCurrent" class="timecode">00:00</span>
+            <input id="videoSeekSlider" class="range-slider" type="range" min="0" max="100" step="0.5" value="0" aria-label="מיקום בסרטון" />
+            <span id="videoTimeDuration" class="timecode">00:00</span>
+          </div>
+          <div class="video-btn-row">
+            <button id="videoPlayPauseBtn" class="btn btn-primary btn-sm btn-flex" type="button">
+              <span id="videoPlayIcon" class="btn-ic" data-icon="pause" data-size="15"></span>
+              <span id="videoPlayLabel">השהה</span>
+            </button>
+            <button id="videoRestartBtn" class="btn btn-ghost btn-sm" type="button" title="מההתחלה">
+              <span class="btn-ic" data-icon="restart" data-size="15"></span>
+            </button>
+            <button id="videoMuteBtn" class="btn btn-ghost btn-sm" type="button" title="השתק / בטל השתקה">
+              <span id="videoMuteIcon" class="btn-ic" data-icon="volume" data-size="15"></span>
+            </button>
+          </div>
+          <div id="liveVideoVolRow" class="mini-vol-row hidden">
+            <span class="vol-ic" data-icon="volume" data-size="14"></span>
+            <input id="ytVolumeSlider" class="range-slider" type="range" min="0" max="100" step="2" value="100" aria-label="עוצמת קול וידאו" />
+            <span id="ytVolumePct" class="vol-pct">100%</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Row 3: Integrated Sticky Background Music Strip (Right inside top dock!) -->
+      <section class="music-strip" aria-label="מוזיקת רקע">
+        <div class="music-top-row">
+          <div class="music-info">
+            <span id="musicEq" class="eq-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+            <div class="music-text">
+              <div id="audioTrackTitle" class="music-title">מוזיקת רקע</div>
+              <div id="audioTrackMeta" class="music-meta">הוסיפו שמע והקישו ▶ לניגון ברקע</div>
+            </div>
+          </div>
+          <div class="music-actions">
+            <button id="audioPlayPauseBtn" class="m-btn m-btn-primary" type="button" disabled title="נגן / השהה" aria-label="נגן או השהה מוזיקת רקע">
+              <span id="audioPlayIcon" class="btn-ic" data-icon="play" data-size="14"></span>
+            </button>
+            <button id="audioFadeBtn" class="m-btn m-btn-text" type="button" disabled title="דעיכה הדרגתית (3 שניות)">
+              <span>דעיכה</span>
+            </button>
+            <button id="audioLoopBtn" class="m-btn" type="button" title="נגינה בלופ" aria-label="נגינה בלופ">
+              <span class="btn-ic" data-icon="loop" data-size="14"></span>
+            </button>
+            <button id="audioStopBtn" class="m-btn" type="button" disabled title="עצור" aria-label="עצור מוזיקת רקע">
+              <span class="btn-ic" data-icon="stop" data-size="13"></span>
+            </button>
+          </div>
+        </div>
+        <div id="audioVolRow" class="mini-vol-row">
+          <span class="vol-ic" data-icon="music" data-size="13"></span>
+          <input id="audioVolumeSlider" class="range-slider" type="range" min="0" max="1" step="0.02" value="0.75" aria-label="עוצמת מוזיקת רקע" />
+          <span id="audioVolumePct" class="vol-pct">75%</span>
+        </div>
+      </section>
     </header>
 
     <!-- Manual Session Pairing Screen (Shown only if no ?session= in URL) -->
     <section id="pairPrompt" class="pair-prompt hidden">
       <div class="pair-card">
-        <div class="pair-icon" aria-hidden="true">📡</div>
+        <div class="pair-icon-wrap" data-icon="radio" data-size="34"></div>
         <h2>חיבור למסך הבמה</h2>
         <p>הזינו את קוד החיבור בן 6 התווים שמופיע בפינת מסך הבמה, או סרקו את קוד ה-QR.</p>
         <form id="pairForm" class="pair-form">
@@ -55,112 +191,21 @@
       </div>
     </section>
 
-    <!-- Main Controller Content -->
+    <!-- Main Scrollable Content -->
     <main id="controllerMain" class="main-content">
-      <!-- Stage Audio Unlock Reminder -->
-      <div id="stageUnlockWarn" class="stage-warn hidden" role="alert">
-        <span aria-hidden="true">🔊</span>
-        <span>לחצו פעם אחת על מסך הבמה במחשב כדי לאפשר שמע ומסך מלא.</span>
-      </div>
-
-      <!-- P2P Transfer / Upload Progress Banner -->
-      <div id="transferBanner" class="progress-banner hidden" role="status">
-        <div class="progress-track">
-          <div id="transferProgressFill" class="progress-fill"></div>
-        </div>
-        <span id="transferProgressText" class="progress-text">מעביר למסך...</span>
-      </div>
-
-      <!-- LIVE Program Status & Presenter Controls -->
-      <section class="live-card" aria-label="מצב שידור חי">
-        <div class="live-header">
-          <div class="live-badge-group">
-            <span id="liveBadge" class="status-badge badge-idle">🌄 רקע ראשי</span>
-            <span id="liveTitle" class="live-title">המסך מציג את תמונת הרקע הראשית</span>
-          </div>
-          <button id="clearToBgBtn" class="btn btn-clear" type="button" disabled>
-            <span aria-hidden="true">⏹</span>
-            <span>חזור לרקע</span>
-          </button>
-        </div>
-
-        <!-- Pro Presenter Controls (Visible when a presentation deck is LIVE) -->
-        <div id="liveDeckControls" class="live-deck-controls hidden">
-          <div class="presenter-strip">
-            <div class="presenter-box presenter-current" id="presenterCurrentBox">
-              <div class="presenter-box-head">
-                <span class="presenter-tag tag-live">📡 עכשיו על המסך</span>
-                <strong id="liveSlideCounter" class="presenter-counter">1 / 1</strong>
-              </div>
-              <div class="presenter-thumb-wrap">
-                <img id="liveSlideThumb" class="presenter-thumb" alt="השקף הנוכחי" />
-              </div>
-            </div>
-            <div class="presenter-box presenter-next" id="presenterNextBox">
-              <div class="presenter-box-head">
-                <span class="presenter-tag tag-next">⏭ השקף הבא</span>
-              </div>
-              <div class="presenter-thumb-wrap">
-                <img id="nextSlideThumb" class="presenter-thumb" alt="השקף הבא" />
-                <div id="nextSlideEnd" class="presenter-end hidden">סוף המצגת</div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Private Speaker Notes (from PPTX / ODP) -->
-          <div id="liveSpeakerNotes" class="speaker-notes hidden">
-            <div class="speaker-notes-head">📝 הערות מנחה (בטלפון בלבד)</div>
-            <div id="liveSpeakerNotesText" class="speaker-notes-text"></div>
-          </div>
-
-          <div class="slide-nav-grid">
-            <button id="livePrevSlideBtn" class="btn btn-slide-nav" type="button">
-              <span class="nav-arrow" aria-hidden="true">→</span>
-              <span>שקף קודם</span>
-            </button>
-            <button id="liveNextSlideBtn" class="btn btn-slide-nav btn-slide-next" type="button">
-              <span>שקף הבא</span>
-              <span class="nav-arrow" aria-hidden="true">←</span>
-            </button>
-          </div>
-          <button id="openLiveDeckPreviewBtn" class="btn btn-ghost btn-sm presenter-all-btn" type="button">
-            ⊞ הצג את כל השקפים וקפיצה מהירה
-          </button>
-        </div>
-
-        <!-- Live Video Controls -->
-        <div id="liveVideoControls" class="live-video-controls hidden">
-          <div class="video-scrub-row">
-            <span id="videoTimeCurrent" class="timecode">00:00</span>
-            <input id="videoSeekSlider" class="range-slider" type="range" min="0" max="100" step="0.25" value="0" aria-label="מיקום בסרטון" />
-            <span id="videoTimeDuration" class="timecode">00:00</span>
-          </div>
-          <div class="video-btn-row">
-            <button id="videoPlayPauseBtn" class="btn btn-secondary btn-flex" type="button">⏸ השהה</button>
-            <button id="videoRestartBtn" class="btn btn-ghost" type="button">↺ מההתחלה</button>
-            <button id="videoMuteBtn" class="btn btn-ghost" type="button" aria-label="השתק או בטל השתקה">🔊</button>
-          </div>
-        </div>
-
-        <!-- Live YouTube Sound Controls -->
-        <div id="liveYtControls" class="live-video-controls hidden">
-          <button id="ytUnmuteBtn" class="btn btn-secondary btn-flex" type="button">🔊 הפעל קול</button>
-          <div class="audio-volume-row yt-volume-row">
-            <span class="vol-icon" aria-hidden="true">🔈</span>
-            <input id="ytVolumeSlider" class="range-slider" type="range" min="0" max="100" step="2" value="100" aria-label="עוצמת קול יוטיוב" />
-            <span id="ytVolumePct" class="vol-pct">100%</span>
-          </div>
-        </div>
-      </section>
-
       <!-- Local PREVIEW Panel (Private on Phone — Stage does NOT change until "הצג על המסך") -->
       <section id="previewPanel" class="preview-panel hidden" aria-label="תצוגה מקדימה מקומית">
         <div class="preview-header">
           <div class="preview-title-wrap">
-            <span class="status-badge badge-preview">👁 תצוגה מקדימה · בטלפון בלבד</span>
+            <span class="status-badge badge-preview">
+              <span class="badge-ic" data-icon="eye" data-size="13"></span>
+              <span>תצוגה מקדימה · בטלפון בלבד</span>
+            </span>
             <h2 id="previewTitle" class="preview-title">---</h2>
           </div>
-          <button id="closePreviewBtn" class="icon-close-btn" type="button" aria-label="סגור תצוגה מקדימה">✕</button>
+          <button id="closePreviewBtn" class="icon-close-btn" type="button" aria-label="סגור תצוגה מקדימה">
+            <span class="btn-ic" data-icon="close" data-size="16"></span>
+          </button>
         </div>
 
         <div id="previewStageBox" class="preview-stage-box">
@@ -172,149 +217,105 @@
           </div>
 
           <div id="previewSlideIndicator" class="preview-slide-pill hidden">שקף 1 מתוך 1</div>
-          <div id="previewIsLiveTag" class="preview-live-pill hidden">📡 בשידור חי כעת</div>
+          <div id="previewIsLiveTag" class="preview-live-pill hidden">בשידור חי כעת</div>
         </div>
 
         <div id="previewSpeakerNotes" class="speaker-notes hidden">
-          <div class="speaker-notes-head">📝 הערות לשקף זה</div>
+          <div class="speaker-notes-head">
+            <span class="btn-ic" data-icon="notes" data-size="13"></span>
+            <span>הערות לשקף זה</span>
+          </div>
           <div id="previewSpeakerNotesText" class="speaker-notes-text"></div>
         </div>
 
         <div id="previewDeckTools" class="preview-deck-tools hidden">
           <div class="preview-deck-steppers">
-            <button id="previewPrevBtn" class="btn btn-ghost btn-sm" type="button">→ שקף קודם</button>
+            <button id="previewPrevBtn" class="btn btn-ghost btn-xs" type="button">
+              <span class="btn-ic" data-icon="arrowRight" data-size="14"></span>
+              <span>שקף קודם</span>
+            </button>
             <span class="swipe-tip">החליקו על השקף לניווט</span>
-            <button id="previewNextBtn" class="btn btn-ghost btn-sm" type="button">שקף הבא ←</button>
+            <button id="previewNextBtn" class="btn btn-ghost btn-xs" type="button">
+              <span>שקף הבא</span>
+              <span class="btn-ic" data-icon="arrowLeft" data-size="14"></span>
+            </button>
           </div>
           <div id="previewThumbStrip" class="thumb-strip" role="listbox" aria-label="שקפי המצגת"></div>
         </div>
 
         <div class="preview-actions">
           <button id="goLiveBtn" class="btn btn-go-live" type="button">
-            ▶ הצג על המסך
+            <span class="btn-ic" data-icon="play" data-size="16"></span>
+            <span id="goLiveLabel">הצג על המסך</span>
           </button>
         </div>
       </section>
 
-      <!-- Unified Action Toolbar (NO category tabs at top — categories appear only when adding!) -->
-      <section class="unified-toolbar" aria-label="פעולות רשימה">
-        <button id="openAddSheetBtn" class="btn btn-primary btn-add-main" type="button">
-          <span class="add-plus" aria-hidden="true">+</span>
-          <span>הוסף תוכן</span>
+      <!-- Clean Primary Add Button (No search bar, no reorder button, no top category tabs!) -->
+      <div class="add-hero-bar">
+        <button id="openAddSheetBtn" class="btn btn-primary btn-add-hero" type="button">
+          <span class="btn-ic" data-icon="plus" data-size="19"></span>
+          <span>הוסף תוכן לרשימה</span>
         </button>
-        <div class="search-wrap">
-          <span class="search-icon" aria-hidden="true">🔍</span>
-          <input
-            id="searchInput"
-            class="search-input"
-            type="search"
-            placeholder="חיפוש ברשימה..."
-            autocomplete="off"
-            aria-label="חיפוש ברשימת השידור"
-          />
-        </div>
-        <button id="reorderModeBtn" class="btn btn-ghost btn-reorder-toggle" type="button" aria-pressed="false" title="סידור סדר הפריטים">
-          <span aria-hidden="true">↕</span>
-          <span>סדר</span>
-        </button>
-      </section>
-
-      <!-- Subtle Offline Links Hint -->
-      <div id="linksHint" class="links-hint hidden">
-        לא מחובר למסך: מוצגים הקישורים האחרונים. עריכת קישורים זמינה כשהמסך מחובר.
       </div>
 
-      <!-- Unified All-In-One Rundown List -->
-      <section class="list-section" aria-label="רשימת השידור המלאה">
+      <!-- Unified All-In-One List -->
+      <section class="list-section" aria-label="רשימת השידור">
         <div class="list-meta-bar">
-          <span id="listTotalCount" class="list-count-text">0 פריטים ברשימה</span>
-          <span class="list-swipe-hint">החלק שמאלה למחיקה</span>
+          <span id="listTotalCount" class="list-count-text">0 פריטים</span>
+          <span class="list-gesture-hint">לחיצה ארוכה לסידור · החלקה שמאלה לשם/מחיקה</span>
         </div>
         <div id="unifiedList" class="unified-list" aria-live="polite"></div>
-
-        <!-- Inline Footer Utility (Reset default links with inline confirmation, zero confirm()) -->
-        <div id="listFooter" class="list-footer">
-          <button id="resetLinksBtn" class="btn btn-ghost btn-sm" type="button">שחזר קישורי ברירת מחדל</button>
-          <div id="resetLinksConfirm" class="inline-confirm hidden">
-            <span>לשחזר את רשימת קישורי ברירת המחדל?</span>
-            <div class="inline-confirm-btns">
-              <button id="resetLinksYesBtn" class="btn btn-danger btn-sm" type="button">אישור שחזור</button>
-              <button id="resetLinksNoBtn" class="btn btn-ghost btn-sm" type="button">ביטול</button>
-            </div>
-          </div>
-        </div>
       </section>
     </main>
-
-    <!-- Persistent Sticky Audio Mini-Player -->
-    <footer class="audio-bar" aria-label="נגן מוזיקת רקע">
-      <div class="audio-bar-top">
-        <div class="audio-info">
-          <span id="audioLiveDot" class="audio-dot"></span>
-          <div class="audio-text">
-            <div id="audioTrackTitle" class="audio-title">מוזיקת רקע — לא נבחרה רצועה</div>
-            <div id="audioTrackMeta" class="audio-meta">הוסיפו קובץ שמע והקישו עליו לניגון ברקע</div>
-          </div>
-        </div>
-        <div class="audio-controls">
-          <button id="audioPlayPauseBtn" class="audio-btn audio-btn-main" type="button" disabled title="נגן / השהה">▶</button>
-          <button id="audioFadeBtn" class="audio-btn audio-btn-fade" type="button" disabled title="דעיכה הדרגתית (3 שניות)">דעיכה</button>
-          <button id="audioLoopBtn" class="audio-btn" type="button" title="נגינה בלופ">🔁</button>
-          <button id="audioStopBtn" class="audio-btn audio-btn-stop" type="button" disabled title="עצור">■</button>
-        </div>
-      </div>
-      <div class="audio-volume-row">
-        <span class="vol-icon" aria-hidden="true">🔉</span>
-        <input id="audioVolumeSlider" class="range-slider" type="range" min="0" max="1" step="0.02" value="0.75" aria-label="עוצמת מוזיקת רקע" />
-        <span id="audioVolumePct" class="vol-pct">75%</span>
-      </div>
-    </footer>
   </div>
 
-  <!-- Upload / Add Content Bottom Sheet (File types appear ONLY here!) -->
+  <!-- Bottom Sheet (Upload Categories ONLY here + Add Link + Rename + Backgrounds + Reset All) -->
   <div id="addSheetBackdrop" class="sheet-backdrop hidden" aria-hidden="true">
     <div id="addSheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="addSheetTitle">
       <div class="sheet-handle" aria-hidden="true"></div>
       <div class="sheet-header">
-        <h2 id="addSheetTitle" class="sheet-title">הוספת תוכן לרשימה</h2>
-        <button id="closeAddSheetBtn" class="icon-close-btn" type="button" aria-label="סגור">✕</button>
+        <h2 id="addSheetTitle" class="sheet-title">הוספת תוכן</h2>
+        <button id="closeAddSheetBtn" class="icon-close-btn" type="button" aria-label="סגור">
+          <span class="btn-ic" data-icon="close" data-size="16"></span>
+        </button>
       </div>
 
-      <!-- Category Picker View -->
+      <!-- 1. Category Picker View (Appears ONLY when uploading!) -->
       <div id="addPickerView" class="add-grid">
         <button class="add-tile" data-upload-kind="decks" type="button">
-          <span class="add-tile-icon" aria-hidden="true">📑</span>
+          <span class="add-tile-ic" data-icon="slides" data-size="22"></span>
           <span class="add-tile-title">מצגת ושקפים</span>
           <span class="add-tile-sub">PPTX, PPSX, ODP, PDF, TXT או תמונות</span>
         </button>
         <button class="add-tile" data-upload-kind="images" type="button">
-          <span class="add-tile-icon" aria-hidden="true">🖼️</span>
+          <span class="add-tile-ic" data-icon="image" data-size="22"></span>
           <span class="add-tile-title">תמונה למסך מלא</span>
           <span class="add-tile-sub">PNG, JPG, WebP, GIF</span>
         </button>
         <button class="add-tile" data-upload-kind="videos" type="button">
-          <span class="add-tile-icon" aria-hidden="true">🎬</span>
+          <span class="add-tile-ic" data-icon="video" data-size="22"></span>
           <span class="add-tile-title">סרטון וידאו</span>
           <span class="add-tile-sub">MP4, WebM, MOV (עם קול)</span>
         </button>
         <button class="add-tile" data-upload-kind="audios" type="button">
-          <span class="add-tile-icon" aria-hidden="true">🎵</span>
+          <span class="add-tile-ic" data-icon="music" data-size="22"></span>
           <span class="add-tile-title">מוזיקת רקע</span>
           <span class="add-tile-sub">MP3, WAV, M4A, OGG</span>
         </button>
         <button class="add-tile" data-upload-kind="link" type="button">
-          <span class="add-tile-icon" aria-hidden="true">🔗</span>
+          <span class="add-tile-ic" data-icon="link" data-size="22"></span>
           <span class="add-tile-title">קישור / YouTube</span>
           <span class="add-tile-sub">יוטיוב, Google Slides, אתר</span>
         </button>
         <button class="add-tile" data-upload-kind="backgrounds" type="button">
-          <span class="add-tile-icon" aria-hidden="true">🌄</span>
+          <span class="add-tile-ic" data-icon="background" data-size="22"></span>
           <span class="add-tile-title">רקע ראשי</span>
           <span class="add-tile-sub">תמונת הרקע כשאין שידור</span>
         </button>
       </div>
 
-      <!-- Add / Edit Link Form View -->
+      <!-- 2. Add Link Form View -->
       <form id="linkFormView" class="sheet-form hidden" autocomplete="off">
         <div class="field-group">
           <label class="field-label" for="linkUrlInput">כתובת קישור</label>
@@ -331,8 +332,8 @@
           />
         </div>
         <div class="field-group">
-          <label class="field-label" for="linkTitleInput">שם ברשימה (לא חובה)</label>
-          <input id="linkTitleInput" class="field-input" type="text" dir="auto" placeholder="לדוגמה: ניגון פדה בשלום" />
+          <label class="field-label" for="linkTitleInput">שם להצגה ברשימה (לא חובה)</label>
+          <input id="linkTitleInput" class="field-input" type="text" dir="auto" placeholder="לדוגמה: סרטון פתיחה" />
         </div>
         <label class="field-check">
           <input id="linkWindowCheck" type="checkbox" />
@@ -340,17 +341,51 @@
         </label>
         <div class="sheet-form-actions">
           <button id="linkFormBackBtn" class="btn btn-ghost" type="button">חזרה</button>
-          <button id="linkFormSaveBtn" class="btn btn-primary btn-flex" type="submit">שמור קישור</button>
+          <button id="linkFormSaveBtn" class="btn btn-primary btn-flex" type="submit">הוסף לרשימה</button>
         </div>
       </form>
 
-      <!-- Quick Background Picker View -->
+      <!-- 3. Rename Display Name Form View (Works for EVERY item type!) -->
+      <form id="renameFormView" class="sheet-form hidden" autocomplete="off">
+        <div class="field-group">
+          <label class="field-label" for="renameInput">שם תצוגה ברשימה</label>
+          <input id="renameInput" class="field-input" type="text" dir="auto" maxlength="160" required />
+        </div>
+        <div class="sheet-form-actions">
+          <button id="renameCancelBtn" class="btn btn-ghost" type="button">ביטול</button>
+          <button class="btn btn-primary btn-flex" type="submit">שמור שם</button>
+        </div>
+      </form>
+
+      <!-- 4. Quick Background Picker View -->
       <div id="bgPickerView" class="bg-picker-view hidden">
         <div class="bg-picker-actions">
-          <button id="bgUploadNewBtn" class="btn btn-primary btn-flex" type="button">+ העלה תמונת רקע חדשה</button>
+          <button id="bgUploadNewBtn" class="btn btn-primary btn-flex" type="button">
+            <span class="btn-ic" data-icon="plus" data-size="16"></span>
+            <span>העלה תמונת רקע</span>
+          </button>
           <button id="bgRestoreDefaultBtn" class="btn btn-ghost" type="button">רקע ברירת מחדל</button>
         </div>
         <div id="bgPickerList" class="bg-picker-grid"></div>
+      </div>
+
+      <!-- 5. Settings & Reset All View -->
+      <div id="settingsView" class="settings-view hidden">
+        <div class="settings-card">
+          <div class="settings-card-title">איפוס מלא לאירוע חדש</div>
+          <p class="settings-card-desc">מוחק את כל המצגות, התמונות, הסרטונים, מוזיקת הרקע, הקישורים והרקעים המותאמים אישית — ומחזיר את המערכת נקייה לחלוטין.</p>
+          <button id="resetAllBtn" class="btn btn-danger-outline" type="button">
+            <span class="btn-ic" data-icon="reset" data-size="16"></span>
+            <span>איפוס הכל</span>
+          </button>
+          <div id="resetAllConfirm" class="inline-confirm hidden">
+            <span>למחוק את כל התוכן בטלפון ובמסך ולהתחיל מחדש?</span>
+            <div class="inline-confirm-btns">
+              <button id="resetAllYesBtn" class="btn btn-danger btn-sm" type="button">כן, אפס הכל</button>
+              <button id="resetAllNoBtn" class="btn btn-ghost btn-sm" type="button">ביטול</button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <input id="fileUploadInput" type="file" hidden />
@@ -360,7 +395,6 @@
   <!-- Toast feedback -->
   <div id="toast" class="toast hidden" role="status"></div>
 
-  <script src="./vendor/peerjs.min.js"></script>
   <script src="./vendor/jszip.min.js"></script>
   <script type="module" src="./js/remote-static.js"></script>
 </body>

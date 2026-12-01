@@ -214,35 +214,37 @@ export function createLinksPanel(root, { getLinks, isLive, onPlay, onOp, canEdit
     root.appendChild(list);
 
     const foot = el('div', 'lk-foot');
-    if (pendingReset) {
-      foot.classList.add('is-confirming');
-      foot.appendChild(el('span', 'lk-confirm-text', 'לשחזר? השינויים ברשימה יימחקו.'));
-      const yes = el('button', 'lk-btn lk-btn-danger', 'שחזר');
-      yes.type = 'button';
-      yes.addEventListener('click', () => {
-        clearTimeout(confirmTimer);
-        pendingReset = false;
-        onOp({ op: 'reset' });
-        render(true);
-      });
-      const no = el('button', 'lk-btn lk-btn-ghost', 'ביטול');
-      no.type = 'button';
-      no.addEventListener('click', () => {
-        clearTimeout(confirmTimer);
-        pendingReset = false;
-        render(true);
-      });
-      foot.append(yes, no);
-    } else {
-      const reset = el('button', 'lk-btn lk-btn-ghost', 'שחזר רשימת ברירת מחדל');
-      reset.type = 'button';
-      reset.addEventListener('click', () => {
-        if (!guard()) return;
-        pendingReset = true;
-        armConfirm();
-        render(true);
-      });
-      foot.appendChild(reset);
+    if (links.length > 0) {
+      if (pendingReset) {
+        foot.classList.add('is-confirming');
+        foot.appendChild(el('span', 'lk-confirm-text', 'למחוק את כל הקישורים מהרשימה?'));
+        const yes = el('button', 'lk-btn lk-btn-danger', 'נקה הכל');
+        yes.type = 'button';
+        yes.addEventListener('click', () => {
+          clearTimeout(confirmTimer);
+          pendingReset = false;
+          onOp({ op: 'clear-all' });
+          render(true);
+        });
+        const no = el('button', 'lk-btn lk-btn-ghost', 'ביטול');
+        no.type = 'button';
+        no.addEventListener('click', () => {
+          clearTimeout(confirmTimer);
+          pendingReset = false;
+          render(true);
+        });
+        foot.append(yes, no);
+      } else {
+        const reset = el('button', 'lk-btn lk-btn-ghost', 'נקה את כל הקישורים');
+        reset.type = 'button';
+        reset.addEventListener('click', () => {
+          if (!guard()) return;
+          pendingReset = true;
+          armConfirm();
+          render(true);
+        });
+        foot.appendChild(reset);
+      }
     }
     root.appendChild(foot);
   }

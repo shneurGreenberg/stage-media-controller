@@ -1,63 +1,33 @@
 /**
- * PeerJS WebRTC DataChannel + Same-Browser BroadcastChannel Real-Time Transport.
- * Works 100% statically on GitHub Pages with zero backend server!
- * Supports chunked binary asset transfer (32KB chunks with backpressure) for images,
- * slides, videos, and audio directly from Phone -> Stage Display.
+ * Russia-Proof Multi-Layer Real-Time Transport (Zero VPN, Zero PeerJS, Zero Cloudflare):
+ *  Layer 1: Same-browser BroadcastChannel (0ms local tab sync)
+ *  Layer 2: Multi-Broker MQTT-over-WSS (Alibaba/CN EMQX -> Global EMQX -> EU HiveMQ)
+ *           Works even when ISP/TSPU DPI blocks Cloudflare, Google STUN, or all UDP/WebRTC!
+ *  Layer 3: Automatic Native WebRTC DataChannel upgrade (signaled over MQTT, using direct LAN
+ *           host candidates + Russia-accessible STUN) for ultra-fast local binary media transfers.
  */
+import { MiniMqttClient } from './mqtt-mini.js';
 
-const PEER_PREFIX = 'smctrl-stage-v1-';
-export const CHUNK_SIZE = 48 * 1024;
-const HIGH_WATER_MARK = 768 * 1024;
-const LOW_WATER_MARK = 256 * 1024;
-const ASSET_ACK_TIMEOUT_MS = 45000;
-
-/**
- * Pure helper to slice an ArrayBuffer into fixed-size chunks (unit-tested).
- */
-export function splitBufferIntoChunks(buffer, chunkSize = CHUNK_SIZE) {
-  const totalBytes = buffer.byteLength;
-  const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
-  const chunks = [];
-  for (let i = 0; i < totalChunks; i++) {
-    const start = i * chunkSize;
-    chunks.push(buffer.slice(start, Math.min(start + chunkSize, totalBytes)));
-  }
-  return { chunks, totalChunks, totalBytes };
-}
-// STUN (several providers, not only Google: reachable from Russia) + TURN relay fallback.
-// TURN is what makes it work when the phone is on mobile data (CGNAT / symmetric NAT)
-// and the screen PC is on another network. Candidates are tried in parallel by the browser.
-const ICE_SERVERS = [
-  { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:global.stun.twilio.com:3478' },
-  {
-    urls: [
-      'turn:turn.evan-brass.net',
-      'turn:turn.evan-brass.net?transport=tcp',
-      'turns:turn.evan-brass.net:443?transport=tcp',
-    ],
-    username: 'guest',
-    credential: 'password',
-  },
-  {
-    urls: [
-      'turn:freeturn.net:3478',
-      'turn:freeturn.net:3478?transport=tcp',
-      'turns:freeturn.net:5349',
-    ],
-    username: 'free',
-    credential: 'free',
-  },
+export const RELAY_BROKERS = [
+  'wss://broker-cn.emqx.io:8084/mqtt', // China/Alibaba Cloud — works cleanly in Russia without VPN
+  'wss://broker.emqx.io:8084/mqtt',    // Global EMQX
+  'wss://broker.hivemq.com:8884/mqtt', // EU/Germany HiveMQ
 ];
-const PEER_CONFIG = {
-  debug: 0,
-  config: {
-    iceServers: ICE_SERVERS,
-    iceCandidatePoolSize: 2,
-  },
+
+export const CHUNK_SIZE = 48 * 1024;      // Raw binary chunk size over direct WebRTC DataChannel
+export const WSS_CHUNK_SIZE = 24 * 1024;  // Base64-safe chunk size over WSS/MQTT fallback
+const HIGH_WATER_MARK = 512 * 1024;
+const LOW_WATER_MARK = 192 * 1024;
+const ASSET_ACK_TIMEOUT_MS = 60000;
+
+const RTC_CONFIG = {
+  iceServers: [
+    { urls: 'stun:stun.sipnet.ru:3478' },
+    { urls: 'stun:stun.voip.blackberry.com:3478' },
+    { urls: 'stun:stun.nextcloud.com:443' },
+    { urls: 'stun:stun.l.google.com:19302' },
+  ],
 };
-const DIAL_TIMEOUT_MS = 18000;
 
 export function makeSessionCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -70,9 +40,70 @@ export function makeSessionCode() {
   return out;
 }
 
+export function splitBufferIntoChunks(buffer, chunkSize = CHUNK_SIZE) {
+  const totalBytes = buffer.byteLength;
+  const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
+  const chunks = [];
+  for (let i = 0; i < totalChunks; i++) {
+    const start = i * chunkSize;
+    chunks.push(buffer.slice(start, Math.min(start + chunkSize, totalBytes)));
+  }
+  return { chunks, totalChunks, totalBytes };
+}
+
+export function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+export function base64ToUint8Array(b64) {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function topicRoot(sessionId) {
+  return `smctrl/v2/${sessionId}`;
+}
+
+async function connectFirstAvailableBroker(preferredIdx, topics, clientId, onMessage, onClose) {
+  const order = [];
+  if (Number.isInteger(preferredIdx) && preferredIdx >= 0 && preferredIdx < RELAY_BROKERS.length) {
+    order.push(preferredIdx);
+  }
+  for (let i = 0; i < RELAY_BROKERS.length; i++) {
+    if (!order.includes(i)) order.push(i);
+  }
+
+  let lastErr = null;
+  for (const idx of order) {
+    const client = new MiniMqttClient(RELAY_BROKERS[idx], {
+      clientId,
+      topics,
+      onMessage,
+      onClose,
+    });
+    try {
+      await client.connect(6500);
+      return { client, brokerIndex: idx };
+    } catch (err) {
+      lastErr = err;
+      client.close();
+    }
+  }
+  throw lastErr || new Error('All relay brokers unreachable');
+}
+
 /**
- * Stage Display Host: accepts connections from Mobile Remotes over PeerJS WebRTC
- * AND same-browser BroadcastChannel tabs.
+ * Stage Display Host: listens on BroadcastChannel + WSS-MQTT relay + optional direct WebRTC DataChannel.
  */
 export class StageHost {
   constructor(sessionId, { onRemoteCountChange, onCommand, onAssetReceived, onStatusChange }) {
@@ -82,14 +113,19 @@ export class StageHost {
     this.onAssetReceived = onAssetReceived;
     this.onStatusChange = onStatusChange;
 
-    this.connections = new Map(); // id -> { send(msg), isOpen() }
-    this.incomingTransfers = new Map(); // assetId -> { mimeType, totalChunks, chunks, received }
-    this.peer = null;
+    this.connections = new Map(); // id -> { send(msg), isOpen(), dc?, pc? }
+    this.incomingTransfers = new Map();
     this.bc = null;
-    this.bcRemotes = new Set();
+    this.mqtt = null;
+    this.brokerIndex = 0;
+    this.destroyed = false;
+    this._reconnectTimer = null;
+    this._pruneTimer = null;
 
     this._initBroadcastChannel();
-    this._initPeer();
+    if (typeof WebSocket !== 'undefined') {
+      this._connectMqtt(0);
+    }
   }
 
   _initBroadcastChannel() {
@@ -102,10 +138,10 @@ export class StageHost {
 
       if (data.type === 'bc:hello') {
         if (!this.connections.has(clientId)) {
-          this.bcRemotes.add(clientId);
           this.connections.set(clientId, {
             send: (payload) => this.bc.postMessage({ ...payload, _fromStage: true, _toClientId: data._clientId }),
             isOpen: () => true,
+            lastSeen: Date.now(),
           });
           this.onRemoteCountChange?.(this.connections.size);
         }
@@ -116,85 +152,203 @@ export class StageHost {
 
       if (data.type === 'bc:bye') {
         if (this.connections.delete(clientId)) {
-          this.bcRemotes.delete(clientId);
           this.onRemoteCountChange?.(this.connections.size);
         }
         return;
       }
 
       const conn = this.connections.get(clientId);
-      if (conn) this._handleMessage(data, conn);
+      if (conn) {
+        conn.lastSeen = Date.now();
+        this._handleMessage(data, conn);
+      }
     };
   }
 
-  _initPeer() {
-    if (!window.Peer) {
-      this.onStatusChange?.('peer-unavailable');
+  async _connectMqtt(preferredIdx = 0) {
+    if (this.destroyed) return;
+    const root = topicRoot(this.sessionId);
+    const toStageTopic = `${root}/to-stage`;
+
+    try {
+      const { client, brokerIndex } = await connectFirstAvailableBroker(
+        preferredIdx,
+        [toStageTopic],
+        `stg_${this.sessionId}_${Math.random().toString(36).slice(2, 6)}`,
+        (_topic, text) => this._onMqttText(text),
+        () => {
+          if (this.destroyed) return;
+          this.onStatusChange?.('reconnecting');
+          clearTimeout(this._reconnectTimer);
+          this._reconnectTimer = setTimeout(() => this._connectMqtt((this.brokerIndex + 1) % RELAY_BROKERS.length), 2000);
+        }
+      );
+
+      if (this.destroyed) {
+        client.close();
+        return;
+      }
+
+      this.mqtt = client;
+      this.brokerIndex = brokerIndex;
+      this.onStatusChange?.('ready', { brokerIndex });
+
+      // Prune stale MQTT remotes that vanished without sending bye (> 65s without heartbeat)
+      clearInterval(this._pruneTimer);
+      this._pruneTimer = setInterval(() => {
+        const now = Date.now();
+        let changed = false;
+        for (const [id, conn] of this.connections.entries()) {
+          if (id.startsWith('mqtt:') && now - (conn.lastSeen || 0) > 65000) {
+            try { conn.pc?.close(); } catch {}
+            this.connections.delete(id);
+            changed = true;
+          }
+        }
+        if (changed) this.onRemoteCountChange?.(this.connections.size);
+      }, 15000);
+    } catch {
+      if (this.destroyed) return;
+      this.onStatusChange?.('reconnecting');
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = setTimeout(() => this._connectMqtt(0), 3000);
+    }
+  }
+
+  _ensureMqttRemote(remoteId) {
+    const key = `mqtt:${remoteId}`;
+    let conn = this.connections.get(key);
+    if (!conn) {
+      const replyTopic = `${topicRoot(this.sessionId)}/to-remote/${remoteId}`;
+      conn = {
+        remoteId,
+        dc: null,
+        pc: null,
+        lastSeen: Date.now(),
+        send: (payload) => {
+          if (conn.dc && conn.dc.readyState === 'open') {
+            try {
+              conn.dc.send(JSON.stringify(payload));
+              return;
+            } catch {
+              // fallback to MQTT
+            }
+          }
+          this.mqtt?.publish(replyTopic, payload);
+        },
+        isOpen: () => Boolean(this.mqtt?.connected || conn.dc?.readyState === 'open'),
+      };
+      this.connections.set(key, conn);
+      this.onRemoteCountChange?.(this.connections.size);
+    }
+    conn.lastSeen = Date.now();
+    return conn;
+  }
+
+  async _onMqttText(text) {
+    let msg;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (!msg || !msg._cid) return;
+    const remoteId = String(msg._cid);
+
+    if (msg.type === 'mqtt:bye') {
+      const key = `mqtt:${remoteId}`;
+      const existing = this.connections.get(key);
+      if (existing) {
+        try { existing.pc?.close(); } catch {}
+        this.connections.delete(key);
+        this.onRemoteCountChange?.(this.connections.size);
+      }
       return;
     }
 
-    const peerId = `${PEER_PREFIX}${this.sessionId}`;
-    this.peer = new window.Peer(peerId, PEER_CONFIG);
+    const conn = this._ensureMqttRemote(remoteId);
 
-    this.peer.on('open', () => {
-      this.onStatusChange?.('ready');
-    });
+    if (msg.type === 'mqtt:hello') {
+      conn.send({ type: 'mqtt:welcome', sessionId: this.sessionId });
+      this.onCommand?.({ type: 'remote:joined' }, conn);
+      return;
+    }
 
-    this.peer.on('connection', (conn) => {
-      const id = `peer:${conn.peer}:${Date.now()}`;
-      const wrapper = {
-        send: (payload) => {
-          if (conn.open) conn.send(payload);
-        },
-        isOpen: () => conn.open,
-      };
+    if (msg.type === 'mqtt:ping') {
+      conn.send({ type: 'mqtt:pong' });
+      return;
+    }
 
-      conn.on('open', () => {
-        this.connections.set(id, wrapper);
-        this.onRemoteCountChange?.(this.connections.size);
-        this.onCommand?.({ type: 'remote:joined' }, wrapper);
-      });
+    // Native WebRTC DataChannel upgrade signaling
+    if (msg.type === 'rtc:offer' && typeof RTCPeerConnection !== 'undefined') {
+      this._handleRtcOffer(conn, msg.sdp);
+      return;
+    }
+    if (msg.type === 'rtc:ice' && conn.pc && msg.candidate) {
+      try { await conn.pc.addIceCandidate(msg.candidate); } catch {}
+      return;
+    }
 
-      conn.on('data', (msg) => this._handleMessage(msg, wrapper));
+    await this._handleMessage(msg, conn);
+  }
 
-      const cleanup = () => {
-        if (this.connections.delete(id)) {
-          this.onRemoteCountChange?.(this.connections.size);
-        }
-      };
-      conn.on('close', cleanup);
-      conn.on('error', cleanup);
-    });
-
-    this.peer.on('disconnected', () => {
-      this.onStatusChange?.('reconnecting');
-      setTimeout(() => {
-        if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
-          this.peer.reconnect();
-        }
-      }, 2000);
-    });
-
-    this.peer.on('error', (err) => {
-      const type = err?.type || String(err);
-      console.warn('[StageHost] PeerJS error:', type);
-      this.onStatusChange?.('error', err);
-      // Recover: ID still held by a previous page load, or signaling server hiccup.
-      if (['unavailable-id', 'network', 'server-error', 'socket-error', 'socket-closed'].includes(type)) {
-        clearTimeout(this._retryTimer);
-        this._retryTimer = setTimeout(() => {
-          if (this.destroyed) return;
-          try { this.peer?.destroy(); } catch {}
-          this._initPeer();
-        }, type === 'unavailable-id' ? 4000 : 3000);
+  async _handleRtcOffer(conn, sdp) {
+    try {
+      if (conn.pc) {
+        try { conn.pc.close(); } catch {}
       }
-    });
+      const pc = new RTCPeerConnection(RTC_CONFIG);
+      conn.pc = pc;
+      const replyTopic = `${topicRoot(this.sessionId)}/to-remote/${conn.remoteId}`;
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate) {
+          this.mqtt?.publish(replyTopic, { type: 'rtc:ice', candidate: ev.candidate });
+        }
+      };
+
+      pc.ondatachannel = (ev) => {
+        const dc = ev.channel;
+        dc.binaryType = 'arraybuffer';
+        conn.dc = dc;
+        dc.onmessage = (mEv) => this._handleRtcData(mEv.data, conn);
+        dc.onclose = () => { if (conn.dc === dc) conn.dc = null; };
+      };
+
+      await pc.setRemoteDescription(sdp);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      this.mqtt?.publish(replyTopic, { type: 'rtc:answer', sdp: pc.localDescription });
+    } catch {
+      // Silent fallback: MQTT WSS relay remains 100% active
+    }
+  }
+
+  async _handleRtcData(raw, conn) {
+    conn.lastSeen = Date.now();
+    if (typeof raw === 'string') {
+      try {
+        await this._handleMessage(JSON.parse(raw), conn);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (raw instanceof ArrayBuffer) {
+      // Binary frame header: [4-byte JSON header len][UTF-8 JSON header][raw chunk bytes]
+      const view = new DataView(raw);
+      if (raw.byteLength < 4) return;
+      const hLen = view.getUint32(0);
+      if (4 + hLen > raw.byteLength) return;
+      const header = JSON.parse(new TextDecoder().decode(new Uint8Array(raw, 4, hLen)));
+      const chunkBytes = raw.slice(4 + hLen);
+      await this._handleMessage({ ...header, data: chunkBytes }, conn);
+    }
   }
 
   async _handleMessage(msg, conn) {
     if (!msg || typeof msg !== 'object') return;
 
-    // Handle chunked binary asset transfer
     if (msg.type === 'asset:start') {
       this.incomingTransfers.set(msg.assetId, {
         mimeType: msg.mimeType || 'application/octet-stream',
@@ -208,7 +362,7 @@ export class StageHost {
     if (msg.type === 'asset:chunk') {
       const transfer = this.incomingTransfers.get(msg.assetId);
       if (!transfer) return;
-      transfer.chunks[msg.index] = msg.data;
+      transfer.chunks[msg.index] = msg.b64 ? base64ToUint8Array(msg.b64) : msg.data;
       transfer.received += 1;
       return;
     }
@@ -223,7 +377,6 @@ export class StageHost {
       return;
     }
 
-    // Direct blob shortcut over BroadcastChannel
     if (msg.type === 'asset:blob') {
       await this.onAssetReceived?.(msg.assetId, msg.blob);
       conn.send({ type: 'asset:ready', assetId: msg.assetId });
@@ -234,9 +387,18 @@ export class StageHost {
   }
 
   broadcast(payload) {
-    for (const conn of this.connections.values()) {
+    // Send over local BroadcastChannel and active WebRTC DataChannels, plus one MQTT broadcast
+    let sentViaMqtt = false;
+    for (const [id, conn] of this.connections.entries()) {
       try {
-        if (conn.isOpen()) conn.send(payload);
+        if (id.startsWith('bc:')) {
+          conn.send(payload);
+        } else if (conn.dc && conn.dc.readyState === 'open') {
+          conn.dc.send(JSON.stringify(payload));
+        } else if (id.startsWith('mqtt:') && !sentViaMqtt && this.mqtt?.connected) {
+          this.mqtt.publish(`${topicRoot(this.sessionId)}/broadcast`, payload);
+          sentViaMqtt = true;
+        }
       } catch {
         // ignore closed channel
       }
@@ -245,33 +407,43 @@ export class StageHost {
 
   destroy() {
     this.destroyed = true;
-    clearTimeout(this._retryTimer);
+    clearTimeout(this._reconnectTimer);
+    clearInterval(this._pruneTimer);
     try { this.bc?.close(); } catch {}
-    try { this.peer?.destroy(); } catch {}
+    try { this.mqtt?.close(); } catch {}
+    for (const conn of this.connections.values()) {
+      try { conn.pc?.close(); } catch {}
+    }
     this.connections.clear();
     this.incomingTransfers.clear();
   }
 }
 
 /**
- * Mobile Remote Client: connects to Stage Display via BroadcastChannel (if same browser)
- * or PeerJS WebRTC DataChannel (cross-device over Wi-Fi / Internet).
+ * Mobile Remote Client: connects via BroadcastChannel (same browser) or WSS-MQTT relay
+ * (works in Russia without VPN!) with automatic native WebRTC DataChannel acceleration.
  */
 export class RemoteClient {
-  constructor(sessionId, { onStatusChange, onMessage }) {
+  constructor(sessionId, { brokerIndex = 0, onStatusChange, onMessage }) {
     this.sessionId = sessionId.toUpperCase();
+    this.preferredBroker = Number.isInteger(Number(brokerIndex)) ? Number(brokerIndex) : 0;
     this.onStatusChange = onStatusChange;
     this.onMessage = onMessage;
 
     this.clientId = `rem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    this.transport = null; // 'bc' | 'peer'
+    this.transport = null; // 'bc' | 'mqtt'
     this.bc = null;
-    this.peer = null;
-    this.conn = null;
+    this.mqtt = null;
+    this.pc = null;
+    this.dc = null;
     this.connected = false;
+    this.stageResponded = false;
     this.destroyed = false;
     this.pendingAssetResolvers = new Map();
     this.inflightTransfers = new Map();
+    this._helloTimer = null;
+    this._pingTimer = null;
+    this._reconnectTimer = null;
 
     this._connect();
   }
@@ -279,7 +451,7 @@ export class RemoteClient {
   _connect() {
     this.onStatusChange?.('connecting');
 
-    // 1. Probe BroadcastChannel first (instant when testing in two tabs of same browser)
+    // 1. Instant local BroadcastChannel probe (same browser tabs)
     if (typeof BroadcastChannel !== 'undefined') {
       this.bc = new BroadcastChannel(`smctrl-bc-${this.sessionId}`);
       this.bc.onmessage = (ev) => {
@@ -291,114 +463,186 @@ export class RemoteClient {
           if (!this.connected) {
             this.transport = 'bc';
             this.connected = true;
-            this.onStatusChange?.('connected');
-            if (this.peer) {
-              try { this.peer.destroy(); } catch {}
-              this.peer = null;
-            }
+            this.stageResponded = true;
+            this.onStatusChange?.('connected', { transport: 'local' });
+            try { this.mqtt?.close(); } catch {}
+            this.mqtt = null;
           }
           return;
         }
-        if (this.transport === 'bc') {
-          this._handleIncoming(data);
-        }
+        if (this.transport === 'bc') this._handleIncoming(data);
       };
 
       this.bc.postMessage({ type: 'bc:hello', _fromRemote: true, _clientId: this.clientId });
       window.addEventListener('beforeunload', () => {
         if (this.transport === 'bc' && this.bc) {
           this.bc.postMessage({ type: 'bc:bye', _fromRemote: true, _clientId: this.clientId });
+        } else if (this.mqtt?.connected) {
+          this.mqtt.publish(`${topicRoot(this.sessionId)}/to-stage`, { type: 'mqtt:bye', _cid: this.clientId });
         }
       });
     }
 
-    // 2. Start PeerJS WebRTC connection after brief 220ms local-tab probe window
+    // 2. Connect WSS-MQTT relay after brief 180ms local probe window
     setTimeout(() => {
       if (this.destroyed || this.transport === 'bc') return;
-      this._connectPeer();
-    }, 220);
+      this._connectMqtt(this.preferredBroker);
+    }, 180);
   }
 
-  _connectPeer() {
-    if (!window.Peer || this.destroyed) return;
-    clearTimeout(this._dialTimer);
-    if (this.peer) {
-      try { this.peer.destroy(); } catch {}
-    }
+  async _connectMqtt(brokerIdx) {
+    if (this.destroyed || this.transport === 'bc') return;
+    const root = topicRoot(this.sessionId);
+    const myTopics = [`${root}/to-remote/${this.clientId}`, `${root}/broadcast`];
 
-    const peer = new window.Peer(PEER_CONFIG);
-    this.peer = peer;
-    peer.on('open', () => {
-      if (this.peer !== peer || this.destroyed || this.transport === 'bc') return;
-      this._dialStage();
-    });
-
-    peer.on('disconnected', () => {
-      // Lost the signaling server: reconnect keeping the same peer object.
-      if (this.peer !== peer || this.destroyed || peer.destroyed) return;
-      setTimeout(() => { try { if (!peer.destroyed) peer.reconnect(); } catch {} }, 1500);
-    });
-
-    peer.on('error', (err) => {
-      const type = err?.type || String(err);
-      console.warn('[RemoteClient] PeerJS error:', type);
-      if (this.peer !== peer || this.transport === 'bc' || this.destroyed) return;
-      this.connected = false;
-      this.onStatusChange?.('reconnecting', { reason: type });
-      setTimeout(() => {
-        if (!this.destroyed && !this.connected && this.transport !== 'bc') {
-          if (type === 'peer-unavailable' && peer.open && !peer.destroyed) {
-            this._dialStage();
-          } else {
-            this._connectPeer();
-          }
+    try {
+      const { client, brokerIndex } = await connectFirstAvailableBroker(
+        brokerIdx,
+        myTopics,
+        `rem_${this.clientId}`,
+        (_topic, text) => this._onMqttText(text),
+        () => {
+          if (this.destroyed || this.transport === 'bc') return;
+          this.connected = false;
+          this.stageResponded = false;
+          this._closeRtc();
+          this.onStatusChange?.('reconnecting', { reason: 'socket-closed' });
+          clearTimeout(this._reconnectTimer);
+          this._reconnectTimer = setTimeout(() => this._connectMqtt((brokerIndex + 1) % RELAY_BROKERS.length), 2000);
         }
-      }, 2200);
-    });
-  }
+      );
 
-  _dialStage() {
-    if (!this.peer || this.peer.destroyed || this.transport === 'bc') return;
-    clearTimeout(this._dialTimer);
-    if (this.conn) { try { this.conn.close(); } catch {} }
-    const targetId = `${PEER_PREFIX}${this.sessionId}`;
-    const conn = this.peer.connect(targetId, { reliable: true, serialization: 'binary' });
-    this.conn = conn;
-
-    // If the data channel does not open (ICE failed / stage not there yet), start over with a fresh peer.
-    this._dialTimer = setTimeout(() => {
-      if (this.destroyed || this.connected || this.transport === 'bc' || this.conn !== conn) return;
-      this.onStatusChange?.('reconnecting', { reason: 'timeout' });
-      this._connectPeer();
-    }, DIAL_TIMEOUT_MS);
-
-    conn.on('open', () => {
-      clearTimeout(this._dialTimer);
-      if (this.transport === 'bc') {
-        conn.close();
+      if (this.destroyed || this.transport === 'bc') {
+        client.close();
         return;
       }
-      this.transport = 'peer';
+
+      this.mqtt = client;
+      this.transport = 'mqtt';
+      this.stageResponded = false;
+      this._sendHelloLoop(brokerIndex);
+    } catch {
+      if (this.destroyed || this.transport === 'bc') return;
+      this.connected = false;
+      this.onStatusChange?.('reconnecting', { reason: 'network' });
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = setTimeout(() => this._connectMqtt(0), 2500);
+    }
+  }
+
+  _sendHelloLoop(currentBrokerIdx) {
+    clearInterval(this._helloTimer);
+    let attempts = 0;
+    const sendHello = () => {
+      if (this.destroyed || !this.mqtt?.connected || this.stageResponded) {
+        clearInterval(this._helloTimer);
+        return;
+      }
+      attempts += 1;
+      this.mqtt.publish(`${topicRoot(this.sessionId)}/to-stage`, { type: 'mqtt:hello', _cid: this.clientId });
+      // If Stage didn't answer on this broker after 4 tries (~6s), try next broker in case Stage failed over
+      if (attempts === 4) {
+        clearInterval(this._helloTimer);
+        this.onStatusChange?.('reconnecting', { reason: 'peer-unavailable' });
+        const nextIdx = (currentBrokerIdx + 1) % RELAY_BROKERS.length;
+        try { this.mqtt?.close(); } catch {}
+        this._connectMqtt(nextIdx);
+      }
+    };
+    sendHello();
+    this._helloTimer = setInterval(sendHello, 1600);
+  }
+
+  async _onMqttText(text) {
+    let msg;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.type === 'mqtt:welcome') {
+      clearInterval(this._helloTimer);
+      const wasConnected = this.connected;
+      this.stageResponded = true;
       this.connected = true;
-      this.onStatusChange?.('connected');
-    });
+      if (!wasConnected) {
+        this.onStatusChange?.('connected', { transport: 'wss' });
+        this._startHeartbeat();
+        this._tryUpgradeWebRtc();
+      }
+      return;
+    }
 
-    conn.on('data', (msg) => this._handleIncoming(msg));
+    if (msg.type === 'mqtt:pong') return;
 
-    conn.on('close', () => {
-      if (this.conn !== conn || this.transport !== 'peer' || this.destroyed) return;
-      this.connected = false;
-      this.onStatusChange?.('reconnecting', { reason: 'closed' });
-      setTimeout(() => {
-        if (!this.destroyed && !this.connected) this._connectPeer();
-      }, 2000);
-    });
+    if (msg.type === 'rtc:answer' && this.pc && msg.sdp) {
+      try { await this.pc.setRemoteDescription(msg.sdp); } catch {}
+      return;
+    }
+    if (msg.type === 'rtc:ice' && this.pc && msg.candidate) {
+      try { await this.pc.addIceCandidate(msg.candidate); } catch {}
+      return;
+    }
 
-    conn.on('error', () => {
-      if (this.conn !== conn || this.transport !== 'peer' || this.destroyed) return;
-      this.connected = false;
-      this.onStatusChange?.('reconnecting', { reason: 'conn-error' });
-    });
+    this._handleIncoming(msg);
+  }
+
+  _startHeartbeat() {
+    clearInterval(this._pingTimer);
+    this._pingTimer = setInterval(() => {
+      if (this.connected && this.mqtt?.connected) {
+        this.mqtt.publish(`${topicRoot(this.sessionId)}/to-stage`, { type: 'mqtt:ping', _cid: this.clientId });
+      }
+    }, 20000);
+  }
+
+  async _tryUpgradeWebRtc() {
+    if (typeof RTCPeerConnection === 'undefined' || !this.mqtt?.connected) return;
+    try {
+      this._closeRtc();
+      const pc = new RTCPeerConnection(RTC_CONFIG);
+      this.pc = pc;
+      const toStage = `${topicRoot(this.sessionId)}/to-stage`;
+
+      const dc = pc.createDataChannel('stage', { ordered: true });
+      dc.binaryType = 'arraybuffer';
+      this.dc = dc;
+
+      dc.onopen = () => {
+        if (this.dc === dc && this.connected) {
+          this.onStatusChange?.('connected', { transport: 'p2p' });
+        }
+      };
+      dc.onmessage = (ev) => {
+        if (typeof ev.data === 'string') {
+          try { this._handleIncoming(JSON.parse(ev.data)); } catch {}
+        }
+      };
+      dc.onclose = () => {
+        if (this.dc === dc) this.dc = null;
+      };
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate && this.mqtt?.connected) {
+          this.mqtt.publish(toStage, { type: 'rtc:ice', _cid: this.clientId, candidate: ev.candidate });
+        }
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      this.mqtt.publish(toStage, { type: 'rtc:offer', _cid: this.clientId, sdp: pc.localDescription });
+    } catch {
+      // WebRTC blocked or unsupported -> keep using WSS-MQTT seamlessly
+    }
+  }
+
+  _closeRtc() {
+    try { this.dc?.close(); } catch {}
+    try { this.pc?.close(); } catch {}
+    this.dc = null;
+    this.pc = null;
   }
 
   _handleIncoming(msg) {
@@ -419,41 +663,36 @@ export class RemoteClient {
       this.bc.postMessage({ ...payload, _fromRemote: true, _clientId: this.clientId });
       return true;
     }
-    if (this.transport === 'peer' && this.conn && this.conn.open) {
-      this.conn.send(payload);
-      return true;
+    if (this.dc && this.dc.readyState === 'open') {
+      try {
+        this.dc.send(JSON.stringify(payload));
+        return true;
+      } catch {
+        // fallback to MQTT
+      }
+    }
+    if (this.mqtt?.connected) {
+      return this.mqtt.publish(`${topicRoot(this.sessionId)}/to-stage`, { ...payload, _cid: this.clientId });
     }
     return false;
   }
 
-  async waitForBackpressure() {
-    if (this.transport !== 'peer' || !this.conn?.dataChannel) return;
-    const dc = this.conn.dataChannel;
-    if (dc.bufferedAmount <= HIGH_WATER_MARK) return;
-    await new Promise((resolve) => {
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        clearInterval(poll);
-        dc.removeEventListener?.('bufferedamountlow', finish);
-        resolve();
-      };
-      try {
-        dc.bufferedAmountLowThreshold = LOW_WATER_MARK;
-        dc.addEventListener?.('bufferedamountlow', finish, { once: true });
-      } catch {
-        // fallback to fast poll if browser disallows setting threshold
-      }
-      const poll = setInterval(() => {
-        if (!this.connected || dc.bufferedAmount <= LOW_WATER_MARK) finish();
-      }, 15);
-    });
+  async _waitBackpressure(channel) {
+    if (!channel) return;
+    while (channel.bufferedAmount > HIGH_WATER_MARK && this.connected) {
+      await new Promise((r) => setTimeout(r, 18));
+    }
   }
 
-  /**
-   * Stream a Blob to Stage Display in 48KB WebRTC chunks (or direct structured clone on BroadcastChannel).
-   */
+  _packRtcBinaryFrame(headerObj, chunkBuf) {
+    const hBytes = new TextEncoder().encode(JSON.stringify(headerObj));
+    const frame = new Uint8Array(4 + hBytes.length + chunkBuf.byteLength);
+    new DataView(frame.buffer).setUint32(0, hBytes.length);
+    frame.set(hBytes, 4);
+    frame.set(new Uint8Array(chunkBuf), 4 + hBytes.length);
+    return frame.buffer;
+  }
+
   async sendAsset(assetId, blob, onProgress) {
     if (!this.connected || !blob) return false;
     if (this.inflightTransfers.has(assetId)) {
@@ -480,6 +719,7 @@ export class RemoteClient {
         this.pendingAssetResolvers.set(assetId, list);
       });
 
+      // Path 1: BroadcastChannel direct Blob
       if (this.transport === 'bc') {
         this.send({ type: 'asset:blob', assetId, blob });
         onProgress?.(100);
@@ -488,7 +728,9 @@ export class RemoteClient {
       }
 
       const buf = await blob.arrayBuffer();
-      const { chunks, totalChunks, totalBytes } = splitBufferIntoChunks(buf, CHUNK_SIZE);
+      const useRtc = Boolean(this.dc && this.dc.readyState === 'open');
+      const chunkSize = useRtc ? CHUNK_SIZE : WSS_CHUNK_SIZE;
+      const { chunks, totalChunks, totalBytes } = splitBufferIntoChunks(buf, chunkSize);
 
       this.send({
         type: 'asset:start',
@@ -500,14 +742,20 @@ export class RemoteClient {
 
       for (let i = 0; i < totalChunks; i++) {
         if (!this.connected) throw new Error('החיבור למסך הבמה נותק במהלך ההעברה');
-        await this.waitForBackpressure();
-        this.send({
-          type: 'asset:chunk',
-          assetId,
-          index: i,
-          data: chunks[i],
-        });
-        if (onProgress && (i % 4 === 0 || i === totalChunks - 1)) {
+        if (useRtc && this.dc && this.dc.readyState === 'open') {
+          await this._waitBackpressure(this.dc);
+          this.dc.send(this._packRtcBinaryFrame({ type: 'asset:chunk', assetId, index: i }, chunks[i]));
+        } else {
+          await this._waitBackpressure(this.mqtt);
+          this.mqtt.publish(`${topicRoot(this.sessionId)}/to-stage`, {
+            type: 'asset:chunk',
+            _cid: this.clientId,
+            assetId,
+            index: i,
+            b64: arrayBufferToBase64(chunks[i]),
+          });
+        }
+        if (onProgress && (i % 3 === 0 || i === totalChunks - 1)) {
           onProgress(Math.round(((i + 1) / totalChunks) * 100));
         }
       }
@@ -521,5 +769,15 @@ export class RemoteClient {
 
     this.inflightTransfers.set(assetId, transferPromise);
     return transferPromise;
+  }
+
+  destroy() {
+    this.destroyed = true;
+    clearInterval(this._helloTimer);
+    clearInterval(this._pingTimer);
+    clearTimeout(this._reconnectTimer);
+    this._closeRtc();
+    try { this.bc?.close(); } catch {}
+    try { this.mqtt?.close(); } catch {}
   }
 }
