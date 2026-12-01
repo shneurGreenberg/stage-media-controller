@@ -186,6 +186,16 @@ document.addEventListener('keydown', (e) => {
     state.showQr = !state.showQr;
     qrOverlay.classList.toggle('visible', state.showQr);
     broadcastState();
+  } else if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
+    if (state.visual.type === 'deck') {
+      e.preventDefault();
+      host?.broadcast({ type: 'stage:slide-step', delta: 1 });
+    }
+  } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+    if (state.visual.type === 'deck') {
+      e.preventDefault();
+      host?.broadcast({ type: 'stage:slide-step', delta: -1 });
+    }
   } else if (e.key === 'Escape' && !document.fullscreenElement) {
     clearVisualToBackground();
   }
@@ -386,6 +396,10 @@ function showLink(msg) {
     // Try to start WITH sound; a watchdog falls back to muted autoplay if the browser blocks it.
     ytBegin(info, url);
     linkLayer.classList.add('visible');
+  } else if (info.kind === 'slides' && info.embedUrl) {
+    linkFrame.src = info.embedUrl;
+    linkLayer.classList.add('visible');
+    linkOpenExternal.classList.remove('hidden');
   } else if (msg.mode === 'window' || isFrameBlockedHost(url)) {
     // Page refuses to be embedded: open in a separate window, or ask for one click (popup blockers).
     linkFrame.src = 'about:blank';

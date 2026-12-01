@@ -179,6 +179,23 @@ export function applyLinksOp(store, op) {
       [list[i], list[j]] = [list[j], list[i]];
       return true;
     }
+    case 'reorder': {
+      if (!Array.isArray(op.ids) || op.ids.length === 0) return false;
+      const byId = new Map(list.map((l) => [l.id, l]));
+      const next = [];
+      const seen = new Set();
+      for (const id of op.ids) {
+        if (byId.has(id) && !seen.has(id)) {
+          seen.add(id);
+          next.push(byId.get(id));
+        }
+      }
+      for (const l of list) {
+        if (!seen.has(l.id)) next.push(l);
+      }
+      store.links = next;
+      return true;
+    }
     case 'reset': {
       store.links = cloneDefaults();
       store.removed = [];
@@ -241,7 +258,7 @@ function parseStart(u) {
   return m ? (Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0)) : 0;
 }
 
-/** -> { kind: 'youtube', videoId?, listId?, start } | { kind: 'video' } | { kind: 'page' } */
+/** -> { kind: 'youtube', videoId?, listId?, start } | { kind: 'video' } | { kind: 'slides', embedUrl } | { kind: 'page' } */
 export function classifyUrl(url) {
   let u;
   try {
@@ -261,6 +278,15 @@ export function classifyUrl(url) {
     if (m && m[1] !== 'videoseries') return { kind: 'youtube', videoId: m[1], start: parseStart(u) };
     const list = u.searchParams.get('list');
     if (list) return { kind: 'youtube', listId: list, start: 0 };
+  }
+  if (host === 'docs.google.com') {
+    const m = /^\/presentation\/d\/([\w-]{10,})/.exec(u.pathname);
+    if (m) {
+      return {
+        kind: 'slides',
+        embedUrl: `https://docs.google.com/presentation/d/${encodeURIComponent(m[1])}/embed?start=false&loop=false&delayms=60000`,
+      };
+    }
   }
   if (/\.(mp4|webm|mov|m4v|ogv)$/i.test(u.pathname)) return { kind: 'video' };
   return { kind: 'page' };

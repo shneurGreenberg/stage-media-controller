@@ -216,7 +216,7 @@ body.cursor-hidden * {
 }
 
 .qr-status.paired {
-  color: #34d399;
+  color: #38bdf8;
 }
 
 /* One-time Audio & Fullscreen Unlock Banner */
@@ -383,8 +383,8 @@ body.cursor-hidden * {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #34d399;
-  box-shadow: 0 0 6px #34d399;
+  background: #38bdf8;
+  box-shadow: 0 0 6px #38bdf8;
 }
 
 .qr-overlay.collapsed {

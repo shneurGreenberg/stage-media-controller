@@ -31,6 +31,7 @@ function openDb() {
 export function createEmptyLibrary() {
   return {
     activeBackgroundId: null,
+    order: [],
     backgrounds: [],
     images: [],
     videos: [],

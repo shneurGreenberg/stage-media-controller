@@ -6,7 +6,24 @@
  */
 
 const PEER_PREFIX = 'smctrl-stage-v1-';
-const CHUNK_SIZE = 32 * 1024;
+export const CHUNK_SIZE = 48 * 1024;
+const HIGH_WATER_MARK = 768 * 1024;
+const LOW_WATER_MARK = 256 * 1024;
+const ASSET_ACK_TIMEOUT_MS = 45000;
+
+/**
+ * Pure helper to slice an ArrayBuffer into fixed-size chunks (unit-tested).
+ */
+export function splitBufferIntoChunks(buffer, chunkSize = CHUNK_SIZE) {
+  const totalBytes = buffer.byteLength;
+  const totalChunks = Math.max(1, Math.ceil(totalBytes / chunkSize));
+  const chunks = [];
+  for (let i = 0; i < totalChunks; i++) {
+    const start = i * chunkSize;
+    chunks.push(buffer.slice(start, Math.min(start + chunkSize, totalBytes)));
+  }
+  return { chunks, totalChunks, totalBytes };
+}
 // STUN (several providers, not only Google: reachable from Russia) + TURN relay fallback.
 // TURN is what makes it work when the phone is on mobile data (CGNAT / symmetric NAT)
 // and the screen PC is on another network. Candidates are tried in parallel by the browser.
@@ -225,6 +242,15 @@ export class StageHost {
       }
     }
   }
+
+  destroy() {
+    this.destroyed = true;
+    clearTimeout(this._retryTimer);
+    try { this.bc?.close(); } catch {}
+    try { this.peer?.destroy(); } catch {}
+    this.connections.clear();
+    this.incomingTransfers.clear();
+  }
 }
 
 /**
@@ -403,13 +429,30 @@ export class RemoteClient {
   async waitForBackpressure() {
     if (this.transport !== 'peer' || !this.conn?.dataChannel) return;
     const dc = this.conn.dataChannel;
-    while (dc.bufferedAmount > 512 * 1024 && this.connected) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
+    if (dc.bufferedAmount <= HIGH_WATER_MARK) return;
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearInterval(poll);
+        dc.removeEventListener?.('bufferedamountlow', finish);
+        resolve();
+      };
+      try {
+        dc.bufferedAmountLowThreshold = LOW_WATER_MARK;
+        dc.addEventListener?.('bufferedamountlow', finish, { once: true });
+      } catch {
+        // fallback to fast poll if browser disallows setting threshold
+      }
+      const poll = setInterval(() => {
+        if (!this.connected || dc.bufferedAmount <= LOW_WATER_MARK) finish();
+      }, 15);
+    });
   }
 
   /**
-   * Stream a Blob to Stage Display in 32KB WebRTC chunks (or direct structured clone on BroadcastChannel).
+   * Stream a Blob to Stage Display in 48KB WebRTC chunks (or direct structured clone on BroadcastChannel).
    */
   async sendAsset(assetId, blob, onProgress) {
     if (!this.connected || !blob) return false;
@@ -418,9 +461,22 @@ export class RemoteClient {
     }
 
     const transferPromise = (async () => {
-      const readyPromise = new Promise((resolve) => {
+      const readyPromise = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          const cur = this.pendingAssetResolvers.get(assetId);
+          if (cur) {
+            const next = cur.filter((entry) => entry !== entryObj);
+            if (next.length) this.pendingAssetResolvers.set(assetId, next);
+            else this.pendingAssetResolvers.delete(assetId);
+          }
+          reject(new Error('תם הזמן להעברת הקובץ למסך'));
+        }, ASSET_ACK_TIMEOUT_MS);
+        const entryObj = () => {
+          clearTimeout(timer);
+          resolve();
+        };
         const list = this.pendingAssetResolvers.get(assetId) || [];
-        list.push(resolve);
+        list.push(entryObj);
         this.pendingAssetResolvers.set(assetId, list);
       });
 
@@ -432,8 +488,7 @@ export class RemoteClient {
       }
 
       const buf = await blob.arrayBuffer();
-      const totalBytes = buf.byteLength;
-      const totalChunks = Math.max(1, Math.ceil(totalBytes / CHUNK_SIZE));
+      const { chunks, totalChunks, totalBytes } = splitBufferIntoChunks(buf, CHUNK_SIZE);
 
       this.send({
         type: 'asset:start',
@@ -446,13 +501,11 @@ export class RemoteClient {
       for (let i = 0; i < totalChunks; i++) {
         if (!this.connected) throw new Error('החיבור למסך הבמה נותק במהלך ההעברה');
         await this.waitForBackpressure();
-        const start = i * CHUNK_SIZE;
-        const slice = buf.slice(start, Math.min(start + CHUNK_SIZE, totalBytes));
         this.send({
           type: 'asset:chunk',
           assetId,
           index: i,
-          data: slice,
+          data: chunks[i],
         });
         if (onProgress && (i % 4 === 0 || i === totalChunks - 1)) {
           onProgress(Math.round(((i + 1) / totalChunks) * 100));
