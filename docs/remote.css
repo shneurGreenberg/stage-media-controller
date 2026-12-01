@@ -2310,3 +2310,31 @@ input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="
   font-size: var(--text-sm);
 }
 .pair-error.hidden { display: none; }
+
+/* Live slide: pinch to zoom (mirrored on the stage). The surface owns its touches; the page itself never zooms. */
+.presenter-current .presenter-thumb-wrap {
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.presenter-current .presenter-thumb {
+  transform-origin: 0 0;
+  will-change: transform;
+  pointer-events: none;
+}
+.zoom-reset {
+  position: absolute;
+  inset-block-end: 4px;
+  inset-inline-start: 4px;
+  z-index: 2;
+  font: inherit;
+  font-size: var(--text-xs);
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 8px;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.72);
+  border: 2px solid #fff; /* visible by its outline and text, not by colour */
+  cursor: pointer;
+}
+.zoom-reset.hidden { display: none; }

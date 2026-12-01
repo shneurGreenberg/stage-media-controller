@@ -1,5 +1,6 @@
 import { StageHost, makeSessionCode } from './p2p.js';
 import { makeSessionSecret, formatFullCode } from './secure-channel.js';
+import { contentRect, clampView, viewToTransform, transformCss, isFit, FIT_VIEW } from './zoom-view.js';
 import { putBlob, getObjectUrl, listBlobIds, deleteBlob, clearAllData } from './db.js';
 import { classifyUrl, youtubeEmbedUrl, isFrameBlockedHost, loadStageLinks, saveStageLinks, applyLinksOp } from './links.js';
 import { createLinksPanel } from './links-ui.js';
@@ -73,6 +74,7 @@ let currentLinkUrl = null;
 let qrCollapseTimer = null;
 
 const state = {
+  zoom: { ...FIT_VIEW }, // zoom of the slide on screen (mirrors the phone's pinch)
   sessionId: '',
   showQr: true,
   stageConnected: true,
@@ -319,8 +321,35 @@ function replaceBgYtFrame() {
 }
 
 // --- Mutually Exclusive Visual Layer Stopper (Prevents overlapping video / YouTube / slides) ---
+// --- Mirrored pinch zoom of the slide on screen ---
+let lastZoomSeq = 0;
+function slideEls() {
+  return activeSlideSlot === 'A' ? { slot: slideSlotA, img: slideImgA } : { slot: slideSlotB, img: slideImgB };
+}
+function applyStageZoom(view, { instant = false } = {}) {
+  const { slot, img } = slideEls();
+  const W = slot.clientWidth || window.innerWidth;
+  const H = slot.clientHeight || window.innerHeight;
+  const rect = contentRect(W, H, img.naturalWidth, img.naturalHeight, img.classList.contains('cover-mode'));
+  const v = clampView(view, rect, W, H);
+  img.style.transformOrigin = '0 0';
+  // short transition > the ~40ms update interval, so motion looks continuous despite network jitter
+  img.style.transition = instant ? 'none' : 'transform 120ms linear';
+  img.style.transform = isFit(v) ? '' : transformCss(viewToTransform(v, rect, W, H));
+  state.zoom = v;
+}
+function resetStageZoom() {
+  for (const img of [slideImgA, slideImgB]) {
+    img.style.transition = 'none';
+    img.style.transform = '';
+  }
+  state.zoom = { ...FIT_VIEW };
+}
+window.addEventListener('resize', () => { if (!isFit(state.zoom)) applyStageZoom(state.zoom, { instant: true }); });
+
 function stopAllVisuals(except = null) {
   if (except !== 'visual') {
+    resetStageZoom();
     visualStage.classList.remove('visible');
     currentSlideAssetId = null;
   }
@@ -366,6 +395,7 @@ async function showVisualAsset(assetId) {
   const prevSlotEl = activeSlideSlot === 'A' ? slideSlotA : slideSlotB;
   const nextImgEl = nextSlot === 'A' ? slideImgA : slideImgB;
 
+  resetStageZoom(); // a new slide always starts fitted
   nextImgEl.src = url;
   requestAnimationFrame(() => {
     visualStage.classList.add('visible');
@@ -1210,6 +1240,7 @@ async function handleCommand(msg, conn) {
       break;
 
     case 'remote:go-live': {
+      if (msg.assetId !== currentSlideAssetId) resetStageZoom();
       state.visual = {
         type: msg.visualType,
         itemId: msg.itemId,
@@ -1235,6 +1266,16 @@ async function handleCommand(msg, conn) {
     case 'remote:open-link':
       await openLink(msg);
       break;
+
+    case 'remote:zoom': {
+      if (!['deck', 'image'].includes(state.visual.type) || !visualStage.classList.contains('visible')) break;
+      const seq = Number(msg.zseq) || 0;
+      if (seq && seq <= lastZoomSeq) break; // late/duplicate frame: the newer one already won
+      if (seq) lastZoomSeq = seq;
+      applyStageZoom({ scale: msg.scale, cx: msg.cx, cy: msg.cy });
+      if (msg.final) broadcastState(); // other phones follow too
+      break;
+    }
 
     case 'remote:links-op':
       applyLinksOpAndBroadcast(msg.op);

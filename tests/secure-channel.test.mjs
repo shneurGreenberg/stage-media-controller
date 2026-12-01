@@ -79,6 +79,8 @@ test('only real commands need an ack; high-frequency/idempotent ones do not', ()
   assert.equal(commandNeedsAck({ type: 'remote:audio-control', action: 'volume' }), false);
   assert.equal(commandNeedsAck({ type: 'remote:audio-control', action: 'pause' }), true);
   assert.equal(commandNeedsAck({ type: 'remote:video-control', action: 'seek' }), false);
+  assert.equal(commandNeedsAck({ type: 'remote:zoom', final: false }), false);
+  assert.equal(commandNeedsAck({ type: 'remote:zoom', final: true }), true);
   assert.equal(commandNeedsAck({ type: 'asset:chunk' }), false);
   assert.equal(commandNeedsAck(null), false);
 });

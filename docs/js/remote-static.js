@@ -12,6 +12,7 @@ import {
 import { convertPresentationFile, createThumbnailBlob, optimizeImageForStage } from './client-converter.js';
 import { RemoteClient } from './p2p.js';
 import { parsePairInput } from './secure-channel.js';
+import { createZoomGesture, contentRect, viewToTransform, transformCss, isFit, FIT_VIEW } from './zoom-view.js';
 import { loadLinksCache, saveLinksCache, hostOf, normalizeUrl, classifyUrl } from './links.js';
 import { attachThumb } from './link-thumbs.js';
 import {
@@ -66,6 +67,7 @@ const clearToBgBtn = document.getElementById('clearToBgBtn');
 const liveDeckControls = document.getElementById('liveDeckControls');
 const liveSlideCounter = document.getElementById('liveSlideCounter');
 const liveSlideThumb = document.getElementById('liveSlideThumb');
+const zoomResetBtn = document.getElementById('zoomResetBtn');
 const nextSlideThumb = document.getElementById('nextSlideThumb');
 const nextSlideEnd = document.getElementById('nextSlideEnd');
 const liveSpeakerNotes = document.getElementById('liveSpeakerNotes');
@@ -1857,6 +1859,88 @@ function updateVideoProgressUI(currentTime, duration, playing, muted) {
   }
 }
 
+// --- Pinch-to-zoom on the live slide, mirrored live on the stage ---
+const liveThumbWrap = liveSlideThumb.parentElement;
+let zoomSeq = 0;
+let zoomTimer = null;
+let zoomPending = null;
+let zoomLastSentAt = 0;
+let zoomKey = '';
+let zoomHoldUntil = 0; // ignore the stage's zoom echo right after our own gesture / a slide change
+
+function nextZoomSeq() {
+  zoomSeq = Math.max(zoomSeq + 1, Date.now());
+  return zoomSeq;
+}
+function zoomGeometry() {
+  const W = liveThumbWrap.clientWidth || 1;
+  const H = liveThumbWrap.clientHeight || 1;
+  return { W, H, rect: contentRect(W, H, liveSlideThumb.naturalWidth, liveSlideThumb.naturalHeight) };
+}
+function paintZoom(view) {
+  const { W, H, rect } = zoomGeometry();
+  liveSlideThumb.style.transform = isFit(view) ? '' : transformCss(viewToTransform(view, rect, W, H));
+  zoomResetBtn.classList.toggle('hidden', isFit(view));
+}
+function sendZoom(view, final) {
+  const payload = { type: 'remote:zoom', scale: view.scale, cx: view.cx, cy: view.cy, final, zseq: nextZoomSeq() };
+  client?.send(payload, { isBackground: false });
+}
+function queueLiveZoom(view) {
+  zoomPending = view;
+  if (zoomTimer) return;
+  // ~25 updates/s, latest wins (no ack/retry: the next frame supersedes a lost one)
+  zoomTimer = setTimeout(() => {
+    zoomTimer = null;
+    if (!zoomPending) return;
+    zoomLastSentAt = Date.now();
+    sendZoom(zoomPending, false);
+    zoomPending = null;
+  }, Math.max(0, 40 - (Date.now() - zoomLastSentAt)));
+}
+const zoomGesture = createZoomGesture(liveThumbWrap, {
+  getGeometry: zoomGeometry,
+  isEnabled: () => stageState?.visual?.type === 'deck' && Boolean(client?.connected),
+  onView: (view) => {
+    paintZoom(view);
+    queueLiveZoom(view);
+  },
+  onEnd: (view) => {
+    // The very last position goes reliably (acked + retried), so the stage always ends exactly where the phone is.
+    clearTimeout(zoomTimer);
+    zoomTimer = null;
+    zoomPending = null;
+    zoomHoldUntil = Date.now() + 1500;
+    sendZoom(view, true);
+  },
+});
+zoomResetBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  zoomGesture.reset(true);
+});
+window.addEventListener('resize', () => paintZoom(zoomGesture.getView()));
+liveSlideThumb.addEventListener('load', () => paintZoom(zoomGesture.getView()));
+
+/** Called on every render of the stage state: zoom resets with the slide, and follows the stage after a reconnect. */
+function syncZoomWithStage(vis) {
+  const key = vis?.type === 'deck' ? `${vis.itemId}:${vis.slideIndex || 0}` : '';
+  if (key !== zoomKey) {
+    zoomKey = key;
+    zoomGesture.reset(false);
+    paintZoom(FIT_VIEW);
+    zoomHoldUntil = Date.now() + 1500;
+    return;
+  }
+  const z = stageState?.zoom;
+  if (key && z && !zoomGesture.isActive() && Date.now() > zoomHoldUntil) {
+    const cur = zoomGesture.getView();
+    if (Math.abs(cur.scale - z.scale) > 0.01 || Math.abs(cur.cx - z.cx) > 0.01 || Math.abs(cur.cy - z.cy) > 0.01) {
+      zoomGesture.setView(z);
+      paintZoom(zoomGesture.getView());
+    }
+  }
+}
+
 async function renderPresenterStrip(deck, slideIndex) {
   const curSlide = deck?.slides?.[slideIndex];
   const nextSlide = deck?.slides?.[slideIndex + 1];
@@ -1953,6 +2037,7 @@ function renderStageState() {
   qrToggleBtn.setAttribute('aria-pressed', String(Boolean(stageState.showQr)));
 
   const vis = stageState.visual || { type: 'idle' };
+  syncZoomWithStage(vis);
   const isLive = vis.type !== 'idle';
   liveCard.classList.toggle('is-live', isLive);
   liveDeckControls.classList.add('hidden');

@@ -115,13 +115,14 @@ test('drag-reorder.js prevents scroll-vs-drag collision with non-passive touchmo
   assert.ok(js.includes('e.preventDefault()'));
 });
 
-test('every page has a data: favicon (no /favicon.ico 404) and the phone page allows pinch-zoom', () => {
+test('every page has a data: favicon (no /favicon.ico 404) and the phone page itself cannot be pinch-zoomed', () => {
   for (const name of ['index.html', 'stage.html', 'remote.html']) {
     const html = fs.readFileSync(path.join(DOCS_DIR, name), 'utf8');
     assert.match(html, /<link rel="icon" href="data:/, `${name} needs an inline favicon`);
   }
   const remote = fs.readFileSync(path.join(DOCS_DIR, 'remote.html'), 'utf8');
-  assert.equal(/maximum-scale|user-scalable\s*=\s*no/i.test(remote), false);
+  assert.match(remote, /maximum-scale=1(\.0)?/);
+  assert.match(remote, /user-scalable=no/);
 });
 
 test('docs/js is marked as an ES module package (no Node MODULE_TYPELESS warning) and peerjs is gone', () => {

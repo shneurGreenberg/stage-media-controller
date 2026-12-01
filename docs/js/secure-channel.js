@@ -140,6 +140,7 @@ export function commandNeedsAck(payload) {
   if (t === 'remote:audio-control' && payload.action === 'volume') return false;
   if (t === 'remote:yt-control' && payload.action === 'volume') return false;
   if (t === 'remote:video-control' && payload.action === 'seek') return false;
+  if (t === 'remote:zoom' && !payload.final) return false; // live pinch frames: latest wins, the final one is acked
   return true;
 }
 
