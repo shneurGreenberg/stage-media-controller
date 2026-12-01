@@ -2297,3 +2297,16 @@ body.is-reordering-active .main-content {
   .music-strip { padding: 8px 10px 9px; }
   .music-controls-row { gap: 7px; }
 }
+
+body { touch-action: manipulation; }
+input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]), textarea, select { font-size: 16px; }
+
+.pair-error {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border: 2px solid currentColor;
+  border-radius: 10px;
+  font-weight: 700;
+  font-size: var(--text-sm);
+}
+.pair-error.hidden { display: none; }

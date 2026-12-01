@@ -114,3 +114,27 @@ test('drag-reorder.js prevents scroll-vs-drag collision with non-passive touchmo
   assert.ok(js.includes("window.addEventListener('touchmove', onWindowTouchMove, { passive: false })"));
   assert.ok(js.includes('e.preventDefault()'));
 });
+
+test('every page has a data: favicon (no /favicon.ico 404) and the phone page allows pinch-zoom', () => {
+  for (const name of ['index.html', 'stage.html', 'remote.html']) {
+    const html = fs.readFileSync(path.join(DOCS_DIR, name), 'utf8');
+    assert.match(html, /<link rel="icon" href="data:/, `${name} needs an inline favicon`);
+  }
+  const remote = fs.readFileSync(path.join(DOCS_DIR, 'remote.html'), 'utf8');
+  assert.equal(/maximum-scale|user-scalable\s*=\s*no/i.test(remote), false);
+});
+
+test('docs/js is marked as an ES module package (no Node MODULE_TYPELESS warning) and peerjs is gone', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(DOCS_DIR, 'js', 'package.json'), 'utf8'));
+  assert.equal(pkg.type, 'module');
+  assert.equal(fs.existsSync(path.join(DOCS_DIR, 'vendor', 'peerjs.min.js')), false);
+  const root = JSON.parse(fs.readFileSync(path.join(DOCS_DIR, '..', 'package.json'), 'utf8'));
+  assert.equal('peerjs' in (root.dependencies || {}), false);
+  assert.ok(root.dependencies?.jszip || root.devDependencies?.jszip, 'jszip must be declared so npm test works');
+});
+
+test('QR/remote link carries the secret only in the URL fragment (never sent to a server)', () => {
+  const src = fs.readFileSync(path.join(DOCS_DIR, 'js', 'stage-static.js'), 'utf8');
+  assert.match(src, /remote\.html\?session=[^`]*#k=/);
+  assert.equal(/[?&]k=\$\{/.test(src), false);
+});
