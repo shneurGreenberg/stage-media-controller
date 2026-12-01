@@ -38,7 +38,6 @@ function hydrateStaticIcons() {
 // --- DOM References ---
 const connBadge = document.getElementById('connBadge');
 const connIcon = document.getElementById('connIcon');
-const connShortText = document.getElementById('connShortText');
 const connNotice = document.getElementById('connNotice');
 const sessionBadge = document.getElementById('sessionBadge');
 const qrToggleBtn = document.getElementById('qrToggleBtn');
@@ -182,11 +181,11 @@ let initialSyncPending = false;
 let linksOpTimer = null;
 const stageCachedAssets = new Set();
 
-// Background pre-sync state
+// Background idle-only pre-sync state (NEVER competes with live user clicks!)
 let presyncRunning = false;
 let presyncRerunRequested = false;
 let presyncGeneration = 0;
-let urgentTransfersCount = 0;
+let presyncDelayTimer = null;
 
 let preview = null;
 let renderedPreviewDeckId = null;
@@ -263,17 +262,17 @@ async function ensureAssetOnStage(assetId, label = 'קובץ', showProgress = tr
 
   const isLarge = blob.size > 160 * 1024;
   if (showProgress && isLarge) setProgress(true, 6, `מעביר ${label} למסך...`);
-  if (urgent) urgentTransfersCount += 1;
 
   try {
-    await client.sendAsset(
+    const sent = await client.sendAsset(
       assetId,
       blob,
       (pct) => {
         if (showProgress && isLarge) setProgress(true, pct, `מעביר ${label} למסך (${pct}%)...`);
       },
-      urgent ? {} : { shouldPause: () => urgentTransfersCount > 0 }
+      { priority: urgent ? 'urgent' : 'background' }
     );
+    if (!sent) return false; // Preempted cleanly by an urgent user request
     stageCachedAssets.add(assetId);
     updateRowStatesOnly();
     return true;
@@ -281,26 +280,26 @@ async function ensureAssetOnStage(assetId, label = 'קובץ', showProgress = tr
     if (showProgress) showToast(err.message || 'שגיאה בהעברת הקובץ למסך');
     return false;
   } finally {
-    if (urgent) urgentTransfersCount = Math.max(0, urgentTransfersCount - 1);
     if (showProgress && isLarge) setProgress(false);
   }
 }
 
 function pretransferAdjacentSlides(deck, slideIndex) {
   if (!deck?.slides?.length || !client?.connected) return;
-  const neighbors = [slideIndex + 1, slideIndex - 1, slideIndex + 2];
-  (async () => {
+  const neighbors = [slideIndex + 1, slideIndex - 1];
+  setTimeout(async () => {
     for (const idx of neighbors) {
       if (idx < 0 || idx >= deck.slides.length) continue;
+      if (!client?.connected || client.isUserBusy()) return;
       const assetId = deck.slides[idx].assetId;
       if (!stageCachedAssets.has(assetId)) {
         await ensureAssetOnStage(assetId, 'שקף', false, { urgent: false });
       }
     }
-  })();
+  }, 1200);
 }
 
-// --- Automatic Ordered Background Pre-Sync (1. Local BGM -> 2. Backgrounds -> 3. List Order) ---
+// --- Idle-Only Background Pre-Sync (User actions ALWAYS get 100% immediate priority!) ---
 function setPresyncStatus(text, isDone = false) {
   if (!text) {
     presyncBadge.classList.add('hidden');
@@ -311,13 +310,22 @@ function setPresyncStatus(text, isDone = false) {
   presyncBadge.innerHTML = `${svgIcon(isDone ? 'check' : 'cloudCheck', 12)}<span>${text}</span>`;
 }
 
-function schedulePresync() {
+function schedulePresync(idleDelayMs = 2400) {
   if (!client?.connected) return;
+  clearTimeout(presyncDelayTimer);
   if (presyncRunning) {
     presyncRerunRequested = true;
     return;
   }
-  runPresyncLoop();
+  presyncDelayTimer = setTimeout(() => {
+    presyncDelayTimer = null;
+    if (!client?.connected) return;
+    if (client.isUserBusy()) {
+      schedulePresync(2200);
+      return;
+    }
+    runPresyncLoop();
+  }, idleDelayMs);
 }
 
 async function preloadActiveBgmOnStageIfIdle() {
@@ -328,21 +336,27 @@ async function preloadActiveBgmOnStageIfIdle() {
   if (stageHasAudio) return;
 
   if (activeAud.kind === 'youtube' && activeAud.url) {
-    client.send({
-      type: 'remote:audio-control',
-      action: 'load-youtube',
-      itemId: activeAud.id,
-      title: activeAud.title,
-      url: activeAud.url,
-    });
+    client.send(
+      {
+        type: 'remote:audio-control',
+        action: 'load-youtube',
+        itemId: activeAud.id,
+        title: activeAud.title,
+        url: activeAud.url,
+      },
+      { isBackground: true }
+    );
   } else if (activeAud.assetId && stageCachedAssets.has(activeAud.assetId)) {
-    client.send({
-      type: 'remote:audio-control',
-      action: 'load-track',
-      itemId: activeAud.id,
-      title: activeAud.title,
-      assetId: activeAud.assetId,
-    });
+    client.send(
+      {
+        type: 'remote:audio-control',
+        action: 'load-track',
+        itemId: activeAud.id,
+        title: activeAud.title,
+        assetId: activeAud.assetId,
+      },
+      { isBackground: true }
+    );
   }
 }
 
@@ -350,6 +364,7 @@ async function runPresyncLoop() {
   if (presyncRunning || !client?.connected) return;
   presyncRunning = true;
   const myGen = ++presyncGeneration;
+  let wasPreempted = false;
 
   try {
     do {
@@ -376,50 +391,65 @@ async function runPresyncLoop() {
           done += 1;
           continue;
         }
-        setPresyncStatus(`מעלה מראש (${done + 1}/${total})`, false);
+        // If user just clicked anything, pause gracefully and retry when idle!
+        if (client.isUserBusy()) {
+          wasPreempted = true;
+          break;
+        }
+        setPresyncStatus(`טוען בזמן פנוי (${done + 1}/${total})`, false);
         const ok = await ensureAssetOnStage(task.assetId, task.label, false, {
           urgent: false,
           optimizeIfHeavyImage: task.kind === 'background' || task.kind === 'image',
         });
-        if (ok) {
-          done += 1;
-          // The moment the active local BGM arrives on Stage, load it silently so Play is 0ms instant!
-          if (task.kind === 'audio' && task.itemId === getActiveAudioItem()?.id) {
-            await preloadActiveBgmOnStageIfIdle();
-          }
-          // If the active background just arrived and Stage wasn't locked, apply it right away
-          if (task.kind === 'background' && task.itemId === library.activeBackgroundId && stageState && !stageState.bgLocked) {
-            client.send({ type: 'remote:set-background', assetId: task.assetId });
-          }
+        if (!ok) {
+          // Preempted by a user action -> exit immediately so user gets 100% bandwidth!
+          wasPreempted = true;
+          break;
+        }
+        done += 1;
+        if (task.kind === 'audio' && task.itemId === getActiveAudioItem()?.id) {
+          await preloadActiveBgmOnStageIfIdle();
+        }
+        if (task.kind === 'background' && task.itemId === library.activeBackgroundId && stageState && !stageState.bgLocked) {
+          client.send({ type: 'remote:set-background', assetId: task.assetId }, { isBackground: true });
         }
         if (presyncRerunRequested) break;
+        // Brief idle pause between background files so UI & network stay breezy
+        await new Promise((r) => setTimeout(r, 250));
       }
 
-      if (!presyncRerunRequested && client?.connected && myGen === presyncGeneration) {
+      if (!wasPreempted && !presyncRerunRequested && client?.connected && myGen === presyncGeneration) {
         const remaining = buildPresyncQueue(library, links, stageCachedAssets);
         if (remaining.length === 0) {
           await preloadActiveBgmOnStageIfIdle();
           setPresyncStatus('כל הקבצים מוכנים במסך', true);
         }
       }
-    } while (presyncRerunRequested && client?.connected && myGen === presyncGeneration);
+    } while (!wasPreempted && presyncRerunRequested && client?.connected && myGen === presyncGeneration);
   } finally {
     presyncRunning = false;
+    if (wasPreempted && client?.connected && myGen === presyncGeneration) {
+      setPresyncStatus('');
+      schedulePresync(3200);
+    }
   }
 }
 
-// --- Connection ---
+// --- Connection (Unified Wi-Fi icon + Session Code pill — no redundant text word!) ---
 function setConnectionUI(mode, noticeText = '') {
   connBadge.className = `conn-chip is-${mode}`;
   if (mode === 'online') {
-    connIcon.innerHTML = svgIcon('wifi', 13);
-    connShortText.textContent = 'מחובר';
+    connIcon.innerHTML = svgIcon('wifi', 15);
+    connBadge.setAttribute('aria-label', 'מחובר למסך');
+    connBadge.title = 'מחובר למסך';
   } else if (mode === 'connecting') {
-    connIcon.innerHTML = svgIcon('radio', 13);
-    connShortText.textContent = 'מתחבר';
+    connIcon.innerHTML = svgIcon('wifi', 15);
+    connBadge.setAttribute('aria-label', 'מתחבר למסך');
+    connBadge.title = 'מתחבר למסך';
   } else {
-    connIcon.innerHTML = svgIcon('wifiOff', 13);
-    connShortText.textContent = 'מנותק';
+    connIcon.innerHTML = svgIcon('wifiOff', 15);
+    connBadge.setAttribute('aria-label', 'מנותק מהמסך');
+    connBadge.title = 'מנותק מהמסך';
   }
   if (noticeText) {
     connNotice.textContent = noticeText;
@@ -955,7 +985,9 @@ resetAllNoBtn.addEventListener('click', () => {
 });
 
 resetAllYesBtn.addEventListener('click', async () => {
+  clearTimeout(presyncDelayTimer);
   presyncGeneration += 1;
+  client?.abortBackgroundTransfer();
   closePreview();
   await clearAllData().catch(() => {});
   library = createEmptyLibrary();
@@ -1966,9 +1998,12 @@ async function renderUnifiedList(force = false) {
   updateRowStatesOnly();
 }
 
-// Close any swiped row when tapping outside
+// Close any swiped row when tapping outside + immediately yield background pre-sync on any button tap!
 document.addEventListener('pointerdown', (e) => {
   if (!e.target.closest?.('.swipe-item')) closeAnyOpenSwipe();
+  if (e.target.closest?.('button, input[type="range"]')) {
+    client?.noteUserActivity(3000);
+  }
 });
 
 // --- Boot ---

@@ -84,6 +84,8 @@ test('remote.html meets UI requirements: pinned dock with BG & BGM controls, no 
   assert.equal(html.includes('data-upload-kind="backgrounds"'), false, 'Background not inside main list add picker');
   assert.ok(html.includes('id="renameFormView"'), 'Rename form present');
   assert.ok(html.includes('id="resetAllBtn"'), 'Reset All option present');
+  assert.equal(html.includes('id="connShortText"'), false, 'No redundant status text beside Wi-Fi + session code');
+  assert.ok(/<span id="connBadge"[^>]*>[\s\S]*?<span id="sessionBadge"/.test(html), 'Session code merged inside Wi-Fi connection pill');
 });
 
 test('remote.css disables text selection globally except inputs and pins top dock via viewport flex layout', () => {

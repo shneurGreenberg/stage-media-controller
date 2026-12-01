@@ -4,6 +4,7 @@ import {
   RELAY_BROKERS,
   CHUNK_SIZE,
   WSS_CHUNK_SIZE,
+  BG_WSS_CHUNK_SIZE,
   makeSessionCode,
   splitBufferIntoChunks,
   arrayBufferToBase64,
@@ -83,6 +84,14 @@ test('StageHost reassembles both binary and base64 WSS-MQTT chunked transfers an
     assert.equal(received[0].assetId, 'wss_slide');
     assert.equal(received[0].text, new TextDecoder().decode(payload));
     assert.deepEqual(sent, [{ type: 'asset:ready', assetId: 'wss_slide' }]);
+
+    // Test asset:cancel cleans up aborted background transfer cleanly
+    await host._handleMessage({ type: 'asset:start', assetId: 'bg_abort', mimeType: 'text/plain', totalChunks: 5, totalBytes: 500 }, fakeConn);
+    assert.equal(host.incomingTransfers.has('bg_abort'), true);
+    await host._handleMessage({ type: 'asset:cancel', assetId: 'bg_abort' }, fakeConn);
+    assert.equal(host.incomingTransfers.has('bg_abort'), false);
+    assert.ok(BG_WSS_CHUNK_SIZE < WSS_CHUNK_SIZE);
+
     host.destroy();
   } finally {
     globalThis.WebSocket = origWs;

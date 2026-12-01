@@ -15,9 +15,12 @@ export const RELAY_BROKERS = [
 ];
 
 export const CHUNK_SIZE = 48 * 1024;      // Raw binary chunk size over direct WebRTC DataChannel
-export const WSS_CHUNK_SIZE = 44 * 1024;  // Base64-safe chunk size over WSS/MQTT fallback (~58KB per packet)
-const HIGH_WATER_MARK = 512 * 1024;
-const LOW_WATER_MARK = 192 * 1024;
+export const WSS_CHUNK_SIZE = 44 * 1024;  // Urgent user-requested chunk size over WSS/MQTT
+export const BG_WSS_CHUNK_SIZE = 20 * 1024; // Gentle idle-only background chunk size (keeps pipe clear!)
+const HIGH_WATER_MARK = 256 * 1024;
+const BG_HIGH_WATER_MARK = 28 * 1024;     // Max ~1 background chunk in flight so live taps are instant!
+const BG_IDLE_CHUNK_DELAY_MS = 65;        // Breathing room between background chunks over WSS
+const BG_USER_QUIET_MS = 2800;            // Wait after any user tap before background trickle resumes
 const ASSET_ACK_TIMEOUT_MS = 60000;
 
 const RTC_CONFIG = {
@@ -367,6 +370,11 @@ export class StageHost {
       return;
     }
 
+    if (msg.type === 'asset:cancel') {
+      this.incomingTransfers.delete(msg.assetId);
+      return;
+    }
+
     if (msg.type === 'asset:end') {
       const transfer = this.incomingTransfers.get(msg.assetId);
       if (!transfer) return;
@@ -441,6 +449,9 @@ export class RemoteClient {
     this.destroyed = false;
     this.pendingAssetResolvers = new Map();
     this.inflightTransfers = new Map();
+    this._activeBgTransfer = null; // { assetId, aborted, promoted, onProgress }
+    this._urgentActiveCount = 0;
+    this._userQuietUntil = 0;
     this._helloTimer = null;
     this._pingTimer = null;
     this._reconnectTimer = null;
@@ -657,8 +668,30 @@ export class RemoteClient {
     this.onMessage?.(msg);
   }
 
-  send(payload) {
+  /** Record user activity so background pre-sync yields immediately to live user actions. */
+  noteUserActivity(ms = BG_USER_QUIET_MS) {
+    this._userQuietUntil = Math.max(this._userQuietUntil, Date.now() + ms);
+  }
+
+  /** True whenever an urgent user transfer is running or the user tapped something recently. */
+  isUserBusy() {
+    return this._urgentActiveCount > 0 || Date.now() < this._userQuietUntil;
+  }
+
+  /** Immediately abort any in-flight background transfer (unless it's for keepAssetId). */
+  abortBackgroundTransfer(keepAssetId = null) {
+    const bg = this._activeBgTransfer;
+    if (!bg || bg.aborted || bg.promoted) return;
+    if (keepAssetId && bg.assetId === keepAssetId) return;
+    bg.aborted = true;
+  }
+
+  send(payload, { isBackground = false } = {}) {
     if (!this.connected) return false;
+    // Any non-background command (Play, Pause, Next Slide, Open Link, BG, Audio, Volume...) gets instant priority!
+    if (!isBackground && payload?.type && !String(payload.type).startsWith('asset:')) {
+      this.noteUserActivity();
+    }
     if (this.transport === 'bc' && this.bc) {
       this.bc.postMessage({ ...payload, _fromRemote: true, _clientId: this.clientId });
       return true;
@@ -677,9 +710,9 @@ export class RemoteClient {
     return false;
   }
 
-  async _waitBackpressure(channel) {
+  async _waitBackpressure(channel, highWater = HIGH_WATER_MARK) {
     if (!channel) return;
-    while (channel.bufferedAmount > HIGH_WATER_MARK && this.connected) {
+    while (channel.bufferedAmount > highWater && this.connected) {
       await new Promise((r) => setTimeout(r, 18));
     }
   }
@@ -693,67 +726,116 @@ export class RemoteClient {
     return frame.buffer;
   }
 
-  async sendAsset(assetId, blob, onProgress, { shouldPause } = {}) {
+  /**
+   * Send a binary asset to Stage.
+   * - priority: 'urgent' (default, user-requested) -> immediately aborts any other background transfer
+   *   (or promotes it if same assetId) and sends at full speed.
+   * - priority: 'background' (idle-only pre-sync) -> tiny buffer footprint + yields on any user action,
+   *   cancelling cleanly if the user requests another file! Returns false (without throwing) when preempted.
+   */
+  async sendAsset(assetId, blob, onProgress, { priority = 'urgent' } = {}) {
     if (!this.connected || !blob) return false;
+    const isUrgent = priority !== 'background';
+
+    if (isUrgent) {
+      this.noteUserActivity();
+      // If background pre-sync is already transferring this EXACT asset, promote it to full urgent speed!
+      if (this._activeBgTransfer && this._activeBgTransfer.assetId === assetId && !this._activeBgTransfer.aborted) {
+        this._activeBgTransfer.promoted = true;
+        if (onProgress) this._activeBgTransfer.onProgress = onProgress;
+        return this.inflightTransfers.get(assetId);
+      }
+      // Otherwise immediately cancel any competing background transfer so the socket is 100% free!
+      this.abortBackgroundTransfer(assetId);
+    }
+
     if (this.inflightTransfers.has(assetId)) {
       return this.inflightTransfers.get(assetId);
     }
 
+    const bgState = isUrgent ? null : { assetId, aborted: false, promoted: false, onProgress };
+    if (bgState) this._activeBgTransfer = bgState;
+    if (isUrgent) this._urgentActiveCount += 1;
+
     const transferPromise = (async () => {
-      const readyPromise = new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          const cur = this.pendingAssetResolvers.get(assetId);
-          if (cur) {
-            const next = cur.filter((entry) => entry !== entryObj);
-            if (next.length) this.pendingAssetResolvers.set(assetId, next);
-            else this.pendingAssetResolvers.delete(assetId);
-          }
-          reject(new Error('תם הזמן להעברת הקובץ למסך'));
-        }, ASSET_ACK_TIMEOUT_MS);
-        const entryObj = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        const list = this.pendingAssetResolvers.get(assetId) || [];
-        list.push(entryObj);
-        this.pendingAssetResolvers.set(assetId, list);
-      });
+      const isEffectivelyUrgent = () => isUrgent || Boolean(bgState?.promoted);
+      const notifyProgress = (pct) => {
+        if (bgState?.onProgress) bgState.onProgress(pct);
+        else onProgress?.(pct);
+      };
+
+      const makeReadyPromise = () =>
+        new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            const cur = this.pendingAssetResolvers.get(assetId);
+            if (cur) {
+              const next = cur.filter((entry) => entry !== entryObj);
+              if (next.length) this.pendingAssetResolvers.set(assetId, next);
+              else this.pendingAssetResolvers.delete(assetId);
+            }
+            reject(new Error('תם הזמן להעברת הקובץ למסך'));
+          }, ASSET_ACK_TIMEOUT_MS);
+          const entryObj = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const list = this.pendingAssetResolvers.get(assetId) || [];
+          list.push(entryObj);
+          this.pendingAssetResolvers.set(assetId, list);
+        });
 
       // Path 1: BroadcastChannel direct Blob
       if (this.transport === 'bc') {
-        this.send({ type: 'asset:blob', assetId, blob });
-        onProgress?.(100);
+        const readyPromise = makeReadyPromise();
+        this.send({ type: 'asset:blob', assetId, blob }, { isBackground: !isEffectivelyUrgent() });
+        notifyProgress(100);
         await readyPromise;
         return true;
       }
 
       const buf = await blob.arrayBuffer();
+      if (bgState?.aborted && !bgState.promoted) return false;
+
       const useRtc = Boolean(this.dc && this.dc.readyState === 'open');
-      const chunkSize = useRtc ? CHUNK_SIZE : WSS_CHUNK_SIZE;
+      const chunkSize = useRtc ? CHUNK_SIZE : isEffectivelyUrgent() ? WSS_CHUNK_SIZE : BG_WSS_CHUNK_SIZE;
       const { chunks, totalChunks, totalBytes } = splitBufferIntoChunks(buf, chunkSize);
 
-      this.send({
-        type: 'asset:start',
-        assetId,
-        mimeType: blob.type || 'application/octet-stream',
-        totalChunks,
-        totalBytes,
-      });
+      this.send(
+        {
+          type: 'asset:start',
+          assetId,
+          mimeType: blob.type || 'application/octet-stream',
+          totalChunks,
+          totalBytes,
+        },
+        { isBackground: !isEffectivelyUrgent() }
+      );
 
       for (let i = 0; i < totalChunks; i++) {
         if (!this.connected) throw new Error('החיבור למסך הבמה נותק במהלך ההעברה');
-        // Yield cleanly to urgent live commands/transfers when running as background pre-sync
-        if (typeof shouldPause === 'function') {
-          while (shouldPause() && this.connected) {
-            await new Promise((r) => setTimeout(r, 40));
+
+        // Background mode: abort cleanly if user requested another file, or pause cleanly during user taps!
+        if (!isEffectivelyUrgent()) {
+          if (bgState?.aborted) {
+            this.send({ type: 'asset:cancel', assetId }, { isBackground: true });
+            return false;
           }
-          if (!this.connected) throw new Error('החיבור למסך הבמה נותק במהלך ההעברה');
+          while (this.isUserBusy() && this.connected && !bgState?.aborted && !bgState?.promoted) {
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          if (!this.connected) return false;
+          if (bgState?.aborted && !bgState.promoted) {
+            this.send({ type: 'asset:cancel', assetId }, { isBackground: true });
+            return false;
+          }
         }
+
+        const hw = isEffectivelyUrgent() ? HIGH_WATER_MARK : BG_HIGH_WATER_MARK;
         if (useRtc && this.dc && this.dc.readyState === 'open') {
-          await this._waitBackpressure(this.dc);
+          await this._waitBackpressure(this.dc, hw);
           this.dc.send(this._packRtcBinaryFrame({ type: 'asset:chunk', assetId, index: i }, chunks[i]));
         } else {
-          await this._waitBackpressure(this.mqtt);
+          await this._waitBackpressure(this.mqtt, hw);
           this.mqtt.publish(`${topicRoot(this.sessionId)}/to-stage`, {
             type: 'asset:chunk',
             _cid: this.clientId,
@@ -762,16 +844,30 @@ export class RemoteClient {
             b64: arrayBufferToBase64(chunks[i]),
           });
         }
-        if (onProgress && (i % 2 === 0 || i === totalChunks - 1)) {
-          onProgress(Math.round(((i + 1) / totalChunks) * 100));
+
+        // Gentle idle pacing between background WSS chunks so live user clicks NEVER queue behind pre-sync!
+        if (!isEffectivelyUrgent() && !useRtc && i < totalChunks - 1) {
+          await new Promise((r) => setTimeout(r, BG_IDLE_CHUNK_DELAY_MS));
+        }
+
+        if (i % 2 === 0 || i === totalChunks - 1) {
+          notifyProgress(Math.round(((i + 1) / totalChunks) * 100));
         }
       }
 
-      this.send({ type: 'asset:end', assetId });
+      if (bgState?.aborted && !bgState.promoted) {
+        this.send({ type: 'asset:cancel', assetId }, { isBackground: true });
+        return false;
+      }
+
+      const readyPromise = makeReadyPromise();
+      this.send({ type: 'asset:end', assetId }, { isBackground: !isEffectivelyUrgent() });
       await readyPromise;
       return true;
     })().finally(() => {
       this.inflightTransfers.delete(assetId);
+      if (this._activeBgTransfer === bgState) this._activeBgTransfer = null;
+      if (isUrgent) this._urgentActiveCount = Math.max(0, this._urgentActiveCount - 1);
     });
 
     this.inflightTransfers.set(assetId, transferPromise);
