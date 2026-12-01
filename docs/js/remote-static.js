@@ -48,6 +48,8 @@ const pairPrompt = document.getElementById('pairPrompt');
 const pairForm = document.getElementById('pairForm');
 const pairCodeInput = document.getElementById('pairCodeInput');
 const controllerMain = document.getElementById('controllerMain');
+const ptrIndicator = document.getElementById('ptrIndicator');
+const ptrText = document.getElementById('ptrText');
 const stageUnlockWarn = document.getElementById('stageUnlockWarn');
 const transferBanner = document.getElementById('transferBanner');
 const transferProgressFill = document.getElementById('transferProgressFill');
@@ -181,11 +183,12 @@ let initialSyncPending = false;
 let linksOpTimer = null;
 const stageCachedAssets = new Set();
 
-// Background idle-only pre-sync state (NEVER competes with live user clicks!)
+// Background auto-upload state (Starts immediately on add; ALWAYS yields 100% to live user commands!)
 let presyncRunning = false;
 let presyncRerunRequested = false;
 let presyncGeneration = 0;
 let presyncDelayTimer = null;
+const activeTileProgress = new Map(); // itemId -> { pct, text }
 
 let preview = null;
 let renderedPreviewDeckId = null;
@@ -252,8 +255,49 @@ function getActiveAudioItem() {
   return library.audios.find((a) => a.id === library.activeAudioId) || library.audios[0];
 }
 
-// --- Asset Transfer (Urgent Live + Preemptible Background Pre-Sync) ---
-async function ensureAssetOnStage(assetId, label = 'קובץ', showProgress = true, { urgent = true, optimizeIfHeavyImage = false } = {}) {
+// --- Live Per-Tile Upload Progress Updater (Zero list rebuild!) ---
+function setTileUploadProgress(itemId, pct, text = '') {
+  if (!itemId) return;
+  if (pct === null || pct === undefined) {
+    activeTileProgress.delete(itemId);
+  } else {
+    activeTileProgress.set(itemId, { pct: Math.max(0, Math.min(100, Math.round(pct))), text });
+  }
+  const row = unifiedListEl.querySelector(`.swipe-item[data-id="${CSS.escape(itemId)}"]`);
+  if (!row) return;
+  const bar = row.querySelector('.row-upload-bar');
+  const fill = row.querySelector('.row-upload-fill');
+  const pill = row.querySelector('.row-upload-pill');
+  const entry = activeTileProgress.get(itemId);
+  if (entry) {
+    row.classList.add('is-uploading');
+    if (bar) bar.classList.remove('hidden');
+    if (fill) fill.style.width = `${Math.max(4, entry.pct)}%`;
+    if (pill) {
+      pill.classList.remove('hidden');
+      pill.textContent = entry.text || `מעלה ${entry.pct}%`;
+    }
+  } else {
+    row.classList.remove('is-uploading');
+    if (bar) bar.classList.add('hidden');
+    if (fill) fill.style.width = '0%';
+    if (pill) pill.classList.add('hidden');
+  }
+}
+
+function clearAllTileUploadProgress() {
+  for (const id of Array.from(activeTileProgress.keys())) {
+    setTileUploadProgress(id, null);
+  }
+}
+
+// --- Asset Transfer (Urgent Live + Preemptible Auto-Upload with Live Real-Time Progress) ---
+async function ensureAssetOnStage(
+  assetId,
+  label = 'קובץ',
+  showProgress = true,
+  { urgent = true, optimizeIfHeavyImage = false, onChunkProgress = null, itemId = null } = {}
+) {
   if (!client || !client.connected) {
     if (showProgress) showToast('מסך הבמה לא מחובר כרגע');
     return false;
@@ -275,27 +319,32 @@ async function ensureAssetOnStage(assetId, label = 'קובץ', showProgress = tr
     }
   }
 
-  const isLarge = blob.size > 160 * 1024;
-  if (showProgress && isLarge) setProgress(true, 6, `מעביר ${label} למסך...`);
+  const shouldShowTopBar = showProgress && blob.size > 24 * 1024;
+  if (shouldShowTopBar) setProgress(true, 4, `מעלה ${label} למסך (0%)...`);
+  if (itemId && urgent) setTileUploadProgress(itemId, 4, `מעלה 0%`);
 
   try {
     const sent = await client.sendAsset(
       assetId,
       blob,
       (pct) => {
-        if (showProgress && isLarge) setProgress(true, pct, `מעביר ${label} למסך (${pct}%)...`);
+        if (shouldShowTopBar) setProgress(true, pct, `מעלה ${label} למסך (${pct}%)...`);
+        if (itemId && urgent) setTileUploadProgress(itemId, pct, `מעלה ${pct}%`);
+        onChunkProgress?.(pct);
       },
       { priority: urgent ? 'urgent' : 'background' }
     );
     if (!sent) return false; // Preempted cleanly by an urgent user request
     stageCachedAssets.add(assetId);
+    if (itemId && urgent) setTileUploadProgress(itemId, null);
     updateRowStatesOnly();
     return true;
   } catch (err) {
+    if (itemId && urgent) setTileUploadProgress(itemId, null);
     if (showProgress) showToast(err.message || 'שגיאה בהעברת הקובץ למסך');
     return false;
   } finally {
-    if (showProgress && isLarge) setProgress(false);
+    if (shouldShowTopBar) setProgress(false);
   }
 }
 
@@ -311,10 +360,10 @@ function pretransferAdjacentSlides(deck, slideIndex) {
         await ensureAssetOnStage(assetId, 'שקף', false, { urgent: false });
       }
     }
-  }, 1200);
+  }, 900);
 }
 
-// --- Idle-Only Background Pre-Sync (User actions ALWAYS get 100% immediate priority!) ---
+// --- Immediate Auto-Upload Pre-Sync (Starts right after adding; ALWAYS yields instantly to live clicks!) ---
 function setPresyncStatus(text, isDone = false) {
   if (!text) {
     presyncBadge.classList.add('hidden');
@@ -325,7 +374,7 @@ function setPresyncStatus(text, isDone = false) {
   presyncBadge.innerHTML = `${svgIcon(isDone ? 'check' : 'cloudCheck', 12)}<span>${text}</span>`;
 }
 
-function schedulePresync(idleDelayMs = 2400) {
+function schedulePresync(idleDelayMs = 400) {
   if (!client?.connected) return;
   clearTimeout(presyncDelayTimer);
   if (presyncRunning) {
@@ -336,11 +385,23 @@ function schedulePresync(idleDelayMs = 2400) {
     presyncDelayTimer = null;
     if (!client?.connected) return;
     if (client.isUserBusy()) {
-      schedulePresync(2200);
+      schedulePresync(1200);
       return;
     }
     runPresyncLoop();
   }, idleDelayMs);
+}
+
+function computeDeckSyncProgress(deckId, activeAssetPct = 0) {
+  const deck = library.decks.find((d) => d.id === deckId);
+  if (!deck?.slides?.length) return { pct: Math.round(activeAssetPct), synced: 0, total: 1 };
+  const total = deck.slides.length;
+  let synced = 0;
+  for (const s of deck.slides) {
+    if (stageCachedAssets.has(s.assetId)) synced += 1;
+  }
+  const pct = Math.min(99, Math.round(((synced + activeAssetPct / 100) / total) * 100));
+  return { pct, synced, total };
 }
 
 async function preloadActiveBgmOnStageIfIdle() {
@@ -386,6 +447,7 @@ async function runPresyncLoop() {
       presyncRerunRequested = false;
       const queue = buildPresyncQueue(library, links, stageCachedAssets);
       if (queue.length === 0) {
+        clearAllTileUploadProgress();
         await preloadActiveBgmOnStageIfIdle();
         const hasAnyLocal =
           library.audios.some((a) => a.kind !== 'youtube') ||
@@ -406,22 +468,42 @@ async function runPresyncLoop() {
           done += 1;
           continue;
         }
-        // If user just clicked anything, pause gracefully and retry when idle!
         if (client.isUserBusy()) {
           wasPreempted = true;
           break;
         }
-        setPresyncStatus(`טוען בזמן פנוי (${done + 1}/${total})`, false);
+
+        const updateLiveTaskUi = (chunkPct) => {
+          const overallPct = Math.round(((done + chunkPct / 100) / total) * 100);
+          setPresyncStatus(`מעלה למסך · ${overallPct}% (${done + 1}/${total})`, false);
+          if (task.kind === 'deck' && task.itemId) {
+            const dp = computeDeckSyncProgress(task.itemId, chunkPct);
+            setTileUploadProgress(task.itemId, dp.pct, `מעלה ${dp.pct}% (${Math.min(dp.synced + 1, dp.total)}/${dp.total})`);
+          } else if (task.itemId && (task.kind === 'image' || task.kind === 'video')) {
+            setTileUploadProgress(task.itemId, chunkPct, `מעלה ${chunkPct}%`);
+          }
+        };
+
+        updateLiveTaskUi(2);
         const ok = await ensureAssetOnStage(task.assetId, task.label, false, {
           urgent: false,
           optimizeIfHeavyImage: task.kind === 'background' || task.kind === 'image',
+          onChunkProgress: updateLiveTaskUi,
         });
         if (!ok) {
-          // Preempted by a user action -> exit immediately so user gets 100% bandwidth!
+          if (task.itemId) setTileUploadProgress(task.itemId, null);
           wasPreempted = true;
           break;
         }
         done += 1;
+        if (task.kind === 'deck' && task.itemId) {
+          const dp = computeDeckSyncProgress(task.itemId, 0);
+          if (dp.synced >= dp.total) setTileUploadProgress(task.itemId, null);
+          else setTileUploadProgress(task.itemId, Math.round((dp.synced / dp.total) * 100), `מעלה ${Math.round((dp.synced / dp.total) * 100)}% (${dp.synced}/${dp.total})`);
+        } else if (task.itemId) {
+          setTileUploadProgress(task.itemId, null);
+        }
+
         if (task.kind === 'audio' && task.itemId === getActiveAudioItem()?.id) {
           await preloadActiveBgmOnStageIfIdle();
         }
@@ -429,11 +511,11 @@ async function runPresyncLoop() {
           client.send({ type: 'remote:set-background', assetId: task.assetId }, { isBackground: true });
         }
         if (presyncRerunRequested) break;
-        // Brief idle pause between background files so UI & network stay breezy
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, 90));
       }
 
       if (!wasPreempted && !presyncRerunRequested && client?.connected && myGen === presyncGeneration) {
+        clearAllTileUploadProgress();
         const remaining = buildPresyncQueue(library, links, stageCachedAssets);
         if (remaining.length === 0) {
           await preloadActiveBgmOnStageIfIdle();
@@ -444,27 +526,28 @@ async function runPresyncLoop() {
   } finally {
     presyncRunning = false;
     if (wasPreempted && client?.connected && myGen === presyncGeneration) {
+      clearAllTileUploadProgress();
       setPresyncStatus('');
-      schedulePresync(3200);
+      schedulePresync(2400);
     }
   }
 }
 
-// --- Connection (Unified Wi-Fi icon + Session Code pill — no redundant text word!) ---
+// --- Connection (Interactive Wi-Fi + Session Code Pill — tap OR pull-to-refresh to reconnect!) ---
 function setConnectionUI(mode, noticeText = '') {
   connBadge.className = `conn-chip is-${mode}`;
   if (mode === 'online') {
     connIcon.innerHTML = svgIcon('wifi', 15);
-    connBadge.setAttribute('aria-label', 'מחובר למסך');
-    connBadge.title = 'מחובר למסך';
+    connBadge.setAttribute('aria-label', 'מחובר למסך — הקש לרענון חיבור');
+    connBadge.title = 'מחובר למסך · הקש לרענון חיבור';
   } else if (mode === 'connecting') {
     connIcon.innerHTML = svgIcon('wifi', 15);
-    connBadge.setAttribute('aria-label', 'מתחבר למסך');
-    connBadge.title = 'מתחבר למסך';
+    connBadge.setAttribute('aria-label', 'מתחבר למסך — הקש לרענון');
+    connBadge.title = 'מתחבר למסך · הקש לרענון';
   } else {
     connIcon.innerHTML = svgIcon('wifiOff', 15);
-    connBadge.setAttribute('aria-label', 'מנותק מהמסך');
-    connBadge.title = 'מנותק מהמסך';
+    connBadge.setAttribute('aria-label', 'מנותק מהמסך — הקש לחיבור מחדש');
+    connBadge.title = 'מנותק · הקש לחיבור מחדש';
   }
   if (noticeText) {
     connNotice.textContent = noticeText;
@@ -473,6 +556,105 @@ function setConnectionUI(mode, noticeText = '') {
     connNotice.classList.add('hidden');
   }
 }
+
+function forceRefreshConnection() {
+  if (!sessionId || !client) return;
+  clearTimeout(linksOpTimer);
+  clearTimeout(presyncDelayTimer);
+  presyncGeneration += 1;
+  clearAllTileUploadProgress();
+  connBadge.classList.add('is-refreshing');
+  setTimeout(() => connBadge.classList.remove('is-refreshing'), 750);
+  showToast('מרענן חיבור ומסנכרן למסך...');
+  client.forceReconnect();
+}
+
+connBadge.addEventListener('click', () => forceRefreshConnection());
+connBadge.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    forceRefreshConnection();
+  }
+});
+
+// --- Native Pull-to-Refresh at Top of Rundown List ---
+(function initPullToRefresh() {
+  let tracking = false;
+  let startY = 0;
+  let startX = 0;
+  let pullPx = 0;
+  let triggered = false;
+  const THRESHOLD = 56;
+
+  function resetPtr(delay = 0) {
+    const finish = () => {
+      ptrIndicator.style.height = '0px';
+      ptrIndicator.style.opacity = '0';
+      ptrIndicator.classList.remove('is-ready', 'is-refreshing');
+      ptrIndicator.setAttribute('aria-hidden', 'true');
+      pullPx = 0;
+      triggered = false;
+    };
+    if (delay > 0) setTimeout(finish, delay);
+    else finish();
+  }
+
+  controllerMain.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1) return;
+    if (controllerMain.scrollTop > 2) return;
+    if (document.body.classList.contains('is-reordering-active')) return;
+    if (!addSheetBackdrop.classList.contains('hidden')) return;
+    tracking = true;
+    triggered = false;
+    pullPx = 0;
+    startY = e.touches[0].clientY;
+    startX = e.touches[0].clientX;
+  }, { passive: true });
+
+  controllerMain.addEventListener('touchmove', (e) => {
+    if (!tracking || e.touches.length !== 1) return;
+    if (document.body.classList.contains('is-reordering-active') || controllerMain.scrollTop > 2) {
+      tracking = false;
+      resetPtr();
+      return;
+    }
+    const dy = e.touches[0].clientY - startY;
+    const dx = Math.abs(e.touches[0].clientX - startX);
+    if (dy <= 10 || dx > dy) {
+      if (pullPx > 0) resetPtr();
+      return;
+    }
+    pullPx = Math.min(76, Math.round((dy - 10) * 0.55));
+    ptrIndicator.style.height = `${pullPx}px`;
+    ptrIndicator.style.opacity = String(Math.min(1, pullPx / 42));
+    ptrIndicator.setAttribute('aria-hidden', 'false');
+    const ready = pullPx >= THRESHOLD;
+    ptrIndicator.classList.toggle('is-ready', ready);
+    ptrText.textContent = ready ? 'שחרר לרענון חיבור' : 'משוך לרענון חיבור';
+  }, { passive: true });
+
+  controllerMain.addEventListener('touchend', () => {
+    if (!tracking) return;
+    tracking = false;
+    if (pullPx >= THRESHOLD && !triggered) {
+      triggered = true;
+      ptrIndicator.classList.remove('is-ready');
+      ptrIndicator.classList.add('is-refreshing');
+      ptrIndicator.style.height = '44px';
+      ptrIndicator.style.opacity = '1';
+      ptrText.textContent = 'מרענן חיבור...';
+      forceRefreshConnection();
+      resetPtr(850);
+    } else {
+      resetPtr();
+    }
+  }, { passive: true });
+
+  controllerMain.addEventListener('touchcancel', () => {
+    tracking = false;
+    resetPtr();
+  }, { passive: true });
+})();
 
 function connectToSession(code, prefBroker = 0) {
   sessionId = code.trim().toUpperCase();
@@ -1054,13 +1236,16 @@ fileUploadInput.addEventListener('change', async () => {
       let title = baseName(first.name);
 
       if (files.length === 1 && /\.(pptx|ppsx|odp|pdf|txt|md)$/i.test(lower)) {
-        slideObjs = await convertPresentationFile(first, (done, total) => {
-          setProgress(true, Math.round((done / total) * 100), `ממיר שקף ${done} מתוך ${total}...`);
+        slideObjs = await convertPresentationFile(first, (done, total, stageMsg) => {
+          const pct = total > 0 ? Math.max(4, Math.min(82, Math.round((done / total) * 82))) : 6;
+          setProgress(true, pct, stageMsg ? `${stageMsg} (${pct}%)` : `ממיר שקף ${done}/${total} (${pct}%)`);
         });
       } else {
         const sorted = files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
         slideObjs = [];
         for (let i = 0; i < sorted.length; i++) {
+          const pct = Math.max(5, Math.round(((i + 1) / sorted.length) * 80));
+          setProgress(true, pct, `מייעל שקף ${i + 1}/${sorted.length} (${pct}%)...`);
           const optimized = await optimizeImageForStage(sorted[i]);
           slideObjs.push({ blob: optimized, notes: '' });
         }
@@ -1070,6 +1255,8 @@ fileUploadInput.addEventListener('change', async () => {
       const deckId = makeId('deck');
       const slides = [];
       for (let i = 0; i < slideObjs.length; i++) {
+        const savePct = 82 + Math.round(((i + 1) / slideObjs.length) * 18);
+        setProgress(true, savePct, `שומר שקף ${i + 1}/${slideObjs.length} (${savePct}%)...`);
         const assetId = `${deckId}_s${i}`;
         await putBlob(assetId, slideObjs[i].blob);
         let thumbId = null;
@@ -1086,7 +1273,7 @@ fileUploadInput.addEventListener('change', async () => {
       library.decks.unshift({ id: deckId, title, slides, createdAt: Date.now() });
       library.order = prependToOrder(library.order, makeUnifiedKey('deck', deckId));
       await saveLibrary(library);
-      showToast(`המצגת "${title}" נוספה (${slides.length} שקפים)`);
+      showToast(`המצגת "${title}" נוספה (${slides.length} שקפים) — מתחיל העלאה למסך`);
     } else if (kind === 'images') {
       const newKeys = [];
       for (let i = 0; i < files.length; i++) {
@@ -1167,7 +1354,9 @@ fileUploadInput.addEventListener('change', async () => {
 
     lastListStructureSig = '';
     await renderUnifiedList(true);
-    schedulePresync();
+    // Start uploading newly added content to Stage IMMEDIATELY (unless user commands something else!)
+    client?.clearUserQuietWindow();
+    schedulePresync(60);
   } catch (err) {
     console.error('[remote] Upload error:', err);
     showToast(err.message || 'שגיאה בהוספת הקובץ');
@@ -1208,7 +1397,7 @@ async function pushDeckSlideLive(deck, slideIndex) {
       };
     });
   }
-  const ok = await ensureAssetOnStage(slide.assetId, `שקף ${idx + 1}`, true, { urgent: true });
+  const ok = await ensureAssetOnStage(slide.assetId, `שקף ${idx + 1}`, true, { urgent: true, itemId: deck.id });
   if (!ok) return;
   if (!alreadyCached) {
     applyOptimisticState((st) => {
@@ -1465,7 +1654,7 @@ async function playEntryLive(entry, slideIndex = 0, triggerBtn = null) {
       await pushDeckSlideLive(entry.item, slideIndex);
       showToast(`שקף ${slideIndex + 1} מוצג על המסך`);
     } else if (entry.type === 'image') {
-      const ok = await ensureAssetOnStage(entry.item.assetId, 'תמונה', true, { urgent: true, optimizeIfHeavyImage: true });
+      const ok = await ensureAssetOnStage(entry.item.assetId, 'תמונה', true, { urgent: true, optimizeIfHeavyImage: true, itemId: entry.id });
       if (ok) {
         applyOptimisticState((st) => {
           st.visual = { ...(st.visual || {}), type: 'image', itemId: entry.id, title: entry.item.title, assetId: entry.item.assetId };
@@ -1481,7 +1670,7 @@ async function playEntryLive(entry, slideIndex = 0, triggerBtn = null) {
       }
     } else if (entry.type === 'video') {
       previewVideo.pause();
-      const ok = await ensureAssetOnStage(entry.item.assetId, 'סרטון', true, { urgent: true });
+      const ok = await ensureAssetOnStage(entry.item.assetId, 'סרטון', true, { urgent: true, itemId: entry.id });
       if (ok) {
         applyOptimisticState((st) => {
           st.visual = { ...(st.visual || {}), type: 'video', itemId: entry.id, title: entry.item.title, assetId: entry.item.assetId, playing: true, currentTime: 0 };
@@ -2099,6 +2288,10 @@ async function renderUnifiedList(force = false) {
       syncPill.className = 'row-sync-pill hidden';
       syncPill.innerHTML = `${svgIcon('synced', 11)}<span>מוכן</span>`;
       metaRow.appendChild(syncPill);
+
+      const uploadPill = document.createElement('span');
+      uploadPill.className = 'row-upload-pill hidden';
+      metaRow.appendChild(uploadPill);
     }
 
     const statePill = document.createElement('span');
@@ -2141,7 +2334,11 @@ async function renderUnifiedList(force = false) {
     });
     btnGroup.appendChild(playBtn);
 
-    surface.append(thumb, body, btnGroup);
+    const uploadBar = document.createElement('div');
+    uploadBar.className = 'row-upload-bar hidden';
+    uploadBar.innerHTML = '<div class="row-upload-fill"></div>';
+
+    surface.append(thumb, body, btnGroup, uploadBar);
     wrapper.append(actions, surface);
 
     // Conflict-free Long-Press Floating Drag-to-Reorder
@@ -2170,6 +2367,9 @@ async function renderUnifiedList(force = false) {
 
   unifiedListEl.replaceChildren(frag);
   updateRowStatesOnly();
+  for (const [id, info] of activeTileProgress.entries()) {
+    setTileUploadProgress(id, info.pct, info.text);
+  }
 }
 
 // Close any swiped row when tapping outside + immediately yield background pre-sync on any button tap!

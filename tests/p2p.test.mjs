@@ -113,6 +113,26 @@ test('StageHost reassembles both binary and base64 WSS-MQTT chunked transfers an
     assert.equal(received[1].assetId, 'bin_slide');
     assert.equal(received[1].text, new TextDecoder().decode(binPayload));
 
+    // Test missing-chunk detection & recovery (protects against QoS-0 drops over MQTT)
+    sent.length = 0;
+    await host._handleMessage(
+      { type: 'asset:start', assetId: 'drop_test', mimeType: 'text/plain', totalChunks: 3, totalBytes: 9 },
+      fakeConn
+    );
+    await host._handleMessage({ type: 'asset:chunk', assetId: 'drop_test', index: 0, data: new TextEncoder().encode('AAA') }, fakeConn);
+    await host._handleMessage({ type: 'asset:chunk', assetId: 'drop_test', index: 2, data: new TextEncoder().encode('CCC') }, fakeConn);
+    await host._handleMessage({ type: 'asset:end', assetId: 'drop_test' }, fakeConn);
+    assert.deepEqual(sent, [{ type: 'asset:missing', assetId: 'drop_test', missing: [1] }]);
+    assert.equal(received.length, 2); // Not finalized yet!
+
+    // Retransmit missing chunk 1 + end -> completes cleanly!
+    sent.length = 0;
+    await host._handleMessage({ type: 'asset:chunk', assetId: 'drop_test', index: 1, data: new TextEncoder().encode('BBB') }, fakeConn);
+    await host._handleMessage({ type: 'asset:end', assetId: 'drop_test' }, fakeConn);
+    assert.equal(received.length, 3);
+    assert.equal(received[2].text, 'AAABBBCCC');
+    assert.deepEqual(sent, [{ type: 'asset:ready', assetId: 'drop_test' }]);
+
     host.destroy();
   } finally {
     globalThis.WebSocket = origWs;

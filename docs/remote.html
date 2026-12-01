@@ -14,9 +14,10 @@
       <!-- Row 1: Compact Connection & Utility Bar -->
       <div class="dock-topbar">
         <div class="brand-cluster">
-          <span id="connBadge" class="conn-chip is-connecting" aria-live="polite" aria-label="מתחבר למסך" title="מתחבר למסך">
+          <span id="connBadge" class="conn-chip is-connecting" role="button" tabindex="0" aria-live="polite" aria-label="מתחבר למסך — הקש לרענון" title="הקש לרענון חיבור">
             <span id="connIcon" class="chip-ic" aria-hidden="true"></span>
             <span id="sessionBadge" class="session-code">------</span>
+            <span id="connRefreshIc" class="chip-refresh-ic" data-icon="restart" data-size="12" aria-hidden="true"></span>
           </span>
         </div>
         <div class="topbar-actions">
@@ -224,6 +225,12 @@
 
     <!-- Independently Scrollable Rundown Area (Top dock stays 100% pinned above!) -->
     <main id="controllerMain" class="main-content">
+      <!-- Native Pull-to-Refresh Indicator -->
+      <div id="ptrIndicator" class="ptr-indicator" aria-hidden="true">
+        <span class="ptr-ic" data-icon="restart" data-size="15"></span>
+        <span id="ptrText" class="ptr-text">משוך לרענון חיבור</span>
+      </div>
+
       <!-- Local PREVIEW Panel (Phone-only preview for decks/slides) -->
       <section id="previewPanel" class="preview-panel hidden" aria-label="תצוגה מקדימה מקומית">
         <div class="preview-header">

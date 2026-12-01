@@ -44,6 +44,22 @@ async function loadPdfJs() {
   return pdfjsLibPromise;
 }
 
+function yieldToPaint() {
+  if (typeof requestAnimationFrame === 'function') {
+    return new Promise((r) => requestAnimationFrame(() => r()));
+  }
+  return new Promise((r) => setTimeout(r, 0));
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('read failed'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 function canvasToBlob(canvas, type, quality) {
   return new Promise((resolve) => {
     canvas.toBlob((blob) => resolve(blob), type, quality);
@@ -169,6 +185,8 @@ export async function createThumbnailBlob(blob, maxWidth = 320) {
 }
 
 export async function convertPdfFileToSlideBlobs(file, onProgress) {
+  if (typeof onProgress === 'function') onProgress(0, 1, 'טוען קובץ PDF...');
+  await yieldToPaint();
   const pdfjsLib = await loadPdfJs();
   const arrayBuffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) }).promise;
@@ -178,7 +196,7 @@ export async function convertPdfFileToSlideBlobs(file, onProgress) {
   for (let pageNum = 1; pageNum <= total; pageNum++) {
     const page = await pdf.getPage(pageNum);
     const baseVp = page.getViewport({ scale: 1 });
-    const targetWidth = Math.min(1920, Math.max(1280, baseVp.width * 2));
+    const targetWidth = Math.min(1600, Math.max(1200, baseVp.width * 1.8));
     const scale = targetWidth / baseVp.width;
     const viewport = page.getViewport({ scale });
 
@@ -191,9 +209,9 @@ export async function convertPdfFileToSlideBlobs(file, onProgress) {
 
     await page.render({ canvasContext: ctx, viewport }).promise;
 
-    let blob = await canvasToBlob(canvas, 'image/webp', 0.88);
+    let blob = await canvasToBlob(canvas, 'image/webp', 0.82);
     if (!blob || blob.type !== 'image/webp') {
-      blob = await canvasToBlob(canvas, 'image/png', 1);
+      blob = await canvasToBlob(canvas, 'image/jpeg', 0.84);
     }
     // Explicitly release GPU/canvas memory to prevent mobile OOM on large PDFs
     canvas.width = 0;
@@ -201,7 +219,10 @@ export async function convertPdfFileToSlideBlobs(file, onProgress) {
     try { page.cleanup(); } catch { /* ignore */ }
 
     blobs.push(blob);
-    if (typeof onProgress === 'function') onProgress(pageNum, total);
+    if (typeof onProgress === 'function') {
+      onProgress(pageNum, total, `ממיר עמוד ${pageNum} מתוך ${total}...`);
+    }
+    await yieldToPaint();
   }
 
   try { await pdf.destroy(); } catch { /* ignore */ }
@@ -350,6 +371,7 @@ function resolveBgFromXml(doc, relMap, mediaMap) {
  * Accepts optional injected { JSZip, DOMParser } for Node unit tests.
  */
 export async function convertPptxWithNotes(fileOrBuffer, onProgress, deps = {}) {
+  if (typeof onProgress === 'function') onProgress(0, 1, 'פותח קובץ מצגת...');
   const JSZipLib = deps.JSZip || (await loadJsZip());
   const ParserCtor = deps.DOMParser || (typeof DOMParser !== 'undefined' ? DOMParser : null);
   if (!JSZipLib) throw new Error('JSZip לא נטען');
@@ -388,7 +410,7 @@ export async function convertPptxWithNotes(fileOrBuffer, onProgress, deps = {}) 
     throw new Error('לא נמצאו שקפים בקובץ המצגת');
   }
 
-  // Extract embedded media as base64 data URLs
+  // Extract & optimize embedded media (compressing heavy photos turns 30MB PPTX into ~1.5MB!)
   const mediaMap = new Map();
   const mimeMap = {
     png: 'image/png',
@@ -398,15 +420,37 @@ export async function convertPptxWithNotes(fileOrBuffer, onProgress, deps = {}) 
     webp: 'image/webp',
     svg: 'image/svg+xml',
   };
-  for (const name of Object.keys(zip.files)) {
-    if (name.startsWith('ppt/media/') && !zip.files[name].dir) {
-      const base = name.split('/').pop();
-      const ext = (base.split('.').pop() || '').toLowerCase();
-      if (mimeMap[ext]) {
-        const b64 = await zip.files[name].async('base64');
-        mediaMap.set(base, `data:${mimeMap[ext]};base64,${b64}`);
+  const mediaFiles = Object.keys(zip.files).filter((name) => {
+    if (!name.startsWith('ppt/media/') || zip.files[name].dir) return false;
+    const ext = (name.split('.').pop() || '').toLowerCase();
+    return Boolean(mimeMap[ext]);
+  });
+  const totalSteps = mediaFiles.length + slideEntries.length;
+  let completedSteps = 0;
+
+  for (let mIdx = 0; mIdx < mediaFiles.length; mIdx++) {
+    const name = mediaFiles[mIdx];
+    const base = name.split('/').pop();
+    const ext = (base.split('.').pop() || '').toLowerCase();
+    const mime = mimeMap[ext];
+
+    if (typeof document !== 'undefined' && typeof FileReader !== 'undefined' && ext !== 'svg' && ext !== 'gif') {
+      const u8 = await zip.files[name].async('uint8array');
+      let imgBlob = new Blob([u8], { type: mime });
+      if (imgBlob.size > 120 * 1024) {
+        imgBlob = await optimizeImageForStage(imgBlob, { maxWidth: 1600, maxHeight: 1080, quality: 0.78 });
       }
+      mediaMap.set(base, await blobToDataUrl(imgBlob));
+    } else {
+      const b64 = await zip.files[name].async('base64');
+      mediaMap.set(base, `data:${mime};base64,${b64}`);
     }
+
+    completedSteps += 1;
+    if (typeof onProgress === 'function') {
+      onProgress(completedSteps, totalSteps, `מייעל תמונה ${mIdx + 1}/${mediaFiles.length} במצגת...`);
+    }
+    if (typeof document !== 'undefined') await yieldToPaint();
   }
 
   // Check slideMaster1 background as fallback when slide has no explicit bg
@@ -702,7 +746,11 @@ export async function convertPptxWithNotes(fileOrBuffer, onProgress, deps = {}) 
     const svgStr = svgParts.join('\n');
     const blob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
     results.push({ blob, svg: svgStr, notes });
-    if (typeof onProgress === 'function') onProgress(i + 1, slideEntries.length);
+    completedSteps += 1;
+    if (typeof onProgress === 'function') {
+      onProgress(completedSteps, totalSteps, `ממיר שקף ${i + 1} מתוך ${slideEntries.length}...`);
+    }
+    if (typeof document !== 'undefined') await yieldToPaint();
   }
 
   return results;
@@ -804,7 +852,10 @@ export async function convertOdpFileToSlides(fileOrBuffer, onProgress, deps = {}
     svgParts.push('</svg>');
     const svgStr = svgParts.join('\n');
     slides.push({ blob: new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' }), svg: svgStr, notes });
-    if (typeof onProgress === 'function') onProgress(i + 1, pages.length);
+    if (typeof onProgress === 'function') {
+      onProgress(i + 1, pages.length, `ממיר שקף ${i + 1} מתוך ${pages.length}...`);
+    }
+    if (typeof document !== 'undefined') await yieldToPaint();
   }
 
   return slides;
