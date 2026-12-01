@@ -11,6 +11,26 @@
  */
 
 let pdfjsLibPromise = null;
+let jszipLibPromise = null;
+
+async function loadJsZip() {
+  if (typeof window !== 'undefined' && window.JSZip) return window.JSZip;
+  if (!jszipLibPromise) {
+    const src = new URL('../vendor/jszip.min.js', import.meta.url).href;
+    jszipLibPromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = src;
+      script.async = true;
+      script.onload = () => {
+        if (window.JSZip) resolve(window.JSZip);
+        else reject(new Error('JSZip לא נטען'));
+      };
+      script.onerror = () => reject(new Error('שגיאה בטעינת מפענח המצגות'));
+      document.head.appendChild(script);
+    });
+  }
+  return jszipLibPromise;
+}
 
 async function loadPdfJs() {
   if (!pdfjsLibPromise) {
@@ -35,12 +55,15 @@ function canvasToBlob(canvas, type, quality) {
  * Turns 5-12MB raw phone photos into ~140-260KB so switching/syncing backgrounds is 20x faster!
  * Preserves GIFs (possibly animated), SVGs, and already-small images (< 220KB).
  */
-export async function optimizeImageForStage(blob, { maxWidth = 1920, maxHeight = 1080, quality = 0.84 } = {}) {
-  if (!blob || !blob.type?.startsWith('image/')) return blob;
-  if (blob.type === 'image/svg+xml' || blob.type === 'image/gif') return blob;
-  if (blob.size < 220 * 1024) return blob;
-  if (typeof document === 'undefined') return blob;
-
+async function decodeBlobFast(blob) {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(blob);
+      return { source: bmp, width: bmp.width, height: bmp.height, cleanup: () => bmp.close?.() };
+    } catch {
+      // fallback to HTMLImageElement
+    }
+  }
   const url = URL.createObjectURL(blob);
   try {
     const img = await new Promise((resolve, reject) => {
@@ -50,8 +73,29 @@ export async function optimizeImageForStage(blob, { maxWidth = 1920, maxHeight =
       el.onerror = reject;
       el.src = url;
     });
-    const w = img.naturalWidth || 0;
-    const h = img.naturalHeight || 0;
+    return {
+      source: img,
+      width: img.naturalWidth || 0,
+      height: img.naturalHeight || 0,
+      cleanup: () => URL.revokeObjectURL(url),
+    };
+  } catch (err) {
+    URL.revokeObjectURL(url);
+    throw err;
+  }
+}
+
+export async function optimizeImageForStage(blob, { maxWidth = 1920, maxHeight = 1080, quality = 0.84 } = {}) {
+  if (!blob || !blob.type?.startsWith('image/')) return blob;
+  if (blob.type === 'image/svg+xml' || blob.type === 'image/gif') return blob;
+  if (blob.size < 220 * 1024) return blob;
+  if (typeof document === 'undefined') return blob;
+
+  let decoded = null;
+  try {
+    decoded = await decodeBlobFast(blob);
+    const w = decoded.width;
+    const h = decoded.height;
     if (!w || !h) return blob;
 
     const scale = Math.min(1, maxWidth / w, maxHeight / h);
@@ -63,10 +107,10 @@ export async function optimizeImageForStage(blob, { maxWidth = 1920, maxHeight =
     canvas.height = outH;
     const ctx = canvas.getContext('2d', { alpha: blob.type === 'image/png' });
     if (blob.type !== 'image/png') {
-      ctx.fillStyle = '#060a14';
+      ctx.fillStyle = '#0f172a';
       ctx.fillRect(0, 0, outW, outH);
     }
-    ctx.drawImage(img, 0, 0, outW, outH);
+    ctx.drawImage(decoded.source, 0, 0, outW, outH);
 
     let out = await canvasToBlob(canvas, 'image/webp', quality);
     if (!out || out.type !== 'image/webp') {
@@ -81,7 +125,7 @@ export async function optimizeImageForStage(blob, { maxWidth = 1920, maxHeight =
   } catch {
     return blob;
   } finally {
-    URL.revokeObjectURL(url);
+    decoded?.cleanup?.();
   }
 }
 
@@ -94,17 +138,11 @@ export async function createThumbnailBlob(blob, maxWidth = 320) {
   if (blob.type === 'image/svg+xml' || blob.size < 35 * 1024) return null;
   if (typeof document === 'undefined') return null;
 
-  const url = URL.createObjectURL(blob);
+  let decoded = null;
   try {
-    const img = await new Promise((resolve, reject) => {
-      const el = new Image();
-      el.decoding = 'async';
-      el.onload = () => resolve(el);
-      el.onerror = reject;
-      el.src = url;
-    });
-    const w = img.naturalWidth || maxWidth;
-    const h = img.naturalHeight || Math.round((maxWidth * 9) / 16);
+    decoded = await decodeBlobFast(blob);
+    const w = decoded.width || maxWidth;
+    const h = decoded.height || Math.round((maxWidth * 9) / 16);
     if (w <= maxWidth) return null;
 
     const scale = maxWidth / w;
@@ -112,9 +150,9 @@ export async function createThumbnailBlob(blob, maxWidth = 320) {
     canvas.width = Math.max(1, Math.round(w * scale));
     canvas.height = Math.max(1, Math.round(h * scale));
     const ctx = canvas.getContext('2d', { alpha: false });
-    ctx.fillStyle = '#0b1120';
+    ctx.fillStyle = '#0f172a';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    ctx.drawImage(decoded.source, 0, 0, canvas.width, canvas.height);
 
     let thumb = await canvasToBlob(canvas, 'image/webp', 0.78);
     if (!thumb || thumb.type !== 'image/webp') {
@@ -126,7 +164,7 @@ export async function createThumbnailBlob(blob, maxWidth = 320) {
   } catch {
     return null;
   } finally {
-    URL.revokeObjectURL(url);
+    decoded?.cleanup?.();
   }
 }
 
@@ -312,7 +350,7 @@ function resolveBgFromXml(doc, relMap, mediaMap) {
  * Accepts optional injected { JSZip, DOMParser } for Node unit tests.
  */
 export async function convertPptxWithNotes(fileOrBuffer, onProgress, deps = {}) {
-  const JSZipLib = deps.JSZip || (typeof window !== 'undefined' ? window.JSZip : null);
+  const JSZipLib = deps.JSZip || (await loadJsZip());
   const ParserCtor = deps.DOMParser || (typeof DOMParser !== 'undefined' ? DOMParser : null);
   if (!JSZipLib) throw new Error('JSZip לא נטען');
   if (!ParserCtor) throw new Error('DOMParser לא זמין');
@@ -679,7 +717,7 @@ export async function convertPptxFileToSlideBlobs(file, onProgress, deps = {}) {
  * Parse LibreOffice Impress (.odp) files into crisp 16:9 SVG Blobs.
  */
 export async function convertOdpFileToSlides(fileOrBuffer, onProgress, deps = {}) {
-  const JSZipLib = deps.JSZip || (typeof window !== 'undefined' ? window.JSZip : null);
+  const JSZipLib = deps.JSZip || (await loadJsZip());
   const ParserCtor = deps.DOMParser || (typeof DOMParser !== 'undefined' ? DOMParser : null);
   if (!JSZipLib) throw new Error('JSZip לא נטען');
   if (!ParserCtor) throw new Error('DOMParser לא זמין');

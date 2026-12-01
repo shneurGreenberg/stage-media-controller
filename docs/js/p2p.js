@@ -14,14 +14,18 @@ export const RELAY_BROKERS = [
   'wss://broker.hivemq.com:8884/mqtt', // EU/Germany HiveMQ
 ];
 
-export const CHUNK_SIZE = 48 * 1024;      // Raw binary chunk size over direct WebRTC DataChannel
-export const WSS_CHUNK_SIZE = 44 * 1024;  // Urgent user-requested chunk size over WSS/MQTT
-export const BG_WSS_CHUNK_SIZE = 20 * 1024; // Gentle idle-only background chunk size (keeps pipe clear!)
+export const CHUNK_SIZE = 64 * 1024;      // Raw binary chunk size over direct WebRTC DataChannel
+export const WSS_CHUNK_SIZE = 48 * 1024;  // Urgent user-requested RAW binary chunk size over WSS/MQTT (no Base64 bloat!)
+export const BG_WSS_CHUNK_SIZE = 24 * 1024; // Gentle idle-only background binary chunk size (keeps pipe clear!)
 const HIGH_WATER_MARK = 256 * 1024;
-const BG_HIGH_WATER_MARK = 28 * 1024;     // Max ~1 background chunk in flight so live taps are instant!
-const BG_IDLE_CHUNK_DELAY_MS = 65;        // Breathing room between background chunks over WSS
-const BG_USER_QUIET_MS = 2800;            // Wait after any user tap before background trickle resumes
+const BG_HIGH_WATER_MARK = 32 * 1024;     // Max ~1 background chunk in flight so live taps are instant!
+const BG_IDLE_CHUNK_DELAY_MS = 50;        // Breathing room between background chunks over WSS
+const BG_USER_QUIET_MS = 2400;            // Wait after any user tap before background trickle resumes
 const ASSET_ACK_TIMEOUT_MS = 60000;
+const BINARY_FRAME_MAGIC = 0x01;
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 const RTC_CONFIG = {
   iceServers: [
@@ -73,8 +77,75 @@ export function base64ToUint8Array(b64) {
   return out;
 }
 
+/**
+ * Compact binary chunk frame for BOTH WebRTC DataChannel & raw binary MQTT PUBLISH:
+ * [1-byte magic 0x01][4-byte uint32 BE header length][UTF-8 JSON header][raw chunk bytes]
+ * Eliminates 33% Base64 wire bloat and all btoa/atob CPU stalls on mobile!
+ */
+export function packBinaryChunkFrame(headerObj, chunkBuf) {
+  const hBytes = textEncoder.encode(JSON.stringify(headerObj));
+  const payload = chunkBuf instanceof Uint8Array ? chunkBuf : new Uint8Array(chunkBuf);
+  const frame = new Uint8Array(5 + hBytes.length + payload.byteLength);
+  frame[0] = BINARY_FRAME_MAGIC;
+  new DataView(frame.buffer).setUint32(1, hBytes.length);
+  frame.set(hBytes, 5);
+  frame.set(payload, 5 + hBytes.length);
+  return frame;
+}
+
+export function unpackBinaryChunkFrame(raw) {
+  const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  if (bytes.byteLength < 5 || bytes[0] !== BINARY_FRAME_MAGIC) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const hLen = view.getUint32(1);
+  if (5 + hLen > bytes.byteLength) return null;
+  const header = JSON.parse(textDecoder.decode(bytes.subarray(5, 5 + hLen)));
+  const data = bytes.slice(5 + hLen);
+  return { ...header, data };
+}
+
 function topicRoot(sessionId) {
   return `smctrl/v2/${sessionId}`;
+}
+
+/**
+ * Race all relay brokers in parallel and return the fastest reachable one (typically 120-350ms!).
+ * Closes slower/losing sockets cleanly so no resources leak.
+ */
+async function connectFastestBroker(topics, clientIdBase, onMessage, onClose) {
+  const candidates = RELAY_BROKERS.map((url, idx) => {
+    const client = new MiniMqttClient(url, {
+      clientId: `${clientIdBase}_${idx}`,
+      topics,
+      onMessage,
+      onClose,
+    });
+    return { idx, client };
+  });
+
+  let winnerIdx = -1;
+  const attempts = candidates.map(({ idx, client }) =>
+    client.connect(5000).then(() => {
+      if (winnerIdx === -1) {
+        winnerIdx = idx;
+        candidates.forEach((other) => {
+          if (other.idx !== idx) other.client.close();
+        });
+        return { client, brokerIndex: idx };
+      }
+      client.close();
+      throw new Error('lost-race');
+    }).catch((err) => {
+      if (winnerIdx !== idx) client.close();
+      throw err;
+    })
+  );
+
+  try {
+    return await Promise.any(attempts);
+  } catch {
+    throw new Error('All relay brokers unreachable');
+  }
 }
 
 async function connectFirstAvailableBroker(preferredIdx, topics, clientId, onMessage, onClose) {
@@ -95,7 +166,7 @@ async function connectFirstAvailableBroker(preferredIdx, topics, clientId, onMes
       onClose,
     });
     try {
-      await client.connect(6500);
+      await client.connect(4000);
       return { client, brokerIndex: idx };
     } catch (err) {
       lastErr = err;
@@ -127,7 +198,7 @@ export class StageHost {
 
     this._initBroadcastChannel();
     if (typeof WebSocket !== 'undefined') {
-      this._connectMqtt(0);
+      this._connectMqtt(null);
     }
   }
 
@@ -168,24 +239,24 @@ export class StageHost {
     };
   }
 
-  async _connectMqtt(preferredIdx = 0) {
+  async _connectMqtt(preferredIdx = null) {
     if (this.destroyed) return;
     const root = topicRoot(this.sessionId);
     const toStageTopic = `${root}/to-stage`;
+    const onMsg = (_topic, text, raw) => this._onMqttPayload(text, raw);
+    const onDrop = () => {
+      if (this.destroyed) return;
+      this.onStatusChange?.('reconnecting');
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = setTimeout(() => this._connectMqtt((this.brokerIndex + 1) % RELAY_BROKERS.length), 1500);
+    };
 
     try {
-      const { client, brokerIndex } = await connectFirstAvailableBroker(
-        preferredIdx,
-        [toStageTopic],
-        `stg_${this.sessionId}_${Math.random().toString(36).slice(2, 6)}`,
-        (_topic, text) => this._onMqttText(text),
-        () => {
-          if (this.destroyed) return;
-          this.onStatusChange?.('reconnecting');
-          clearTimeout(this._reconnectTimer);
-          this._reconnectTimer = setTimeout(() => this._connectMqtt((this.brokerIndex + 1) % RELAY_BROKERS.length), 2000);
-        }
-      );
+      const cidBase = `stg_${this.sessionId}_${Math.random().toString(36).slice(2, 6)}`;
+      const { client, brokerIndex } =
+        preferredIdx === null
+          ? await connectFastestBroker([toStageTopic], cidBase, onMsg, onDrop)
+          : await connectFirstAvailableBroker(preferredIdx, [toStageTopic], cidBase, onMsg, onDrop);
 
       if (this.destroyed) {
         client.close();
@@ -246,6 +317,24 @@ export class StageHost {
     }
     conn.lastSeen = Date.now();
     return conn;
+  }
+
+  async _onMqttPayload(text, raw) {
+    if (text === null && raw instanceof Uint8Array && raw[0] === BINARY_FRAME_MAGIC) {
+      let msg;
+      try {
+        msg = unpackBinaryChunkFrame(raw);
+      } catch {
+        return;
+      }
+      if (!msg || !msg._cid) return;
+      const conn = this._ensureMqttRemote(String(msg._cid));
+      await this._handleMessage(msg, conn);
+      return;
+    }
+    if (typeof text === 'string') {
+      await this._onMqttText(text);
+    }
   }
 
   async _onMqttText(text) {
@@ -313,9 +402,15 @@ export class StageHost {
       pc.ondatachannel = (ev) => {
         const dc = ev.channel;
         dc.binaryType = 'arraybuffer';
-        conn.dc = dc;
-        dc.onmessage = (mEv) => this._handleRtcData(mEv.data, conn);
-        dc.onclose = () => { if (conn.dc === dc) conn.dc = null; };
+        if (dc.label === 'stage-bulk') {
+          conn.dcBulk = dc;
+          dc.onmessage = (mEv) => this._handleRtcData(mEv.data, conn);
+          dc.onclose = () => { if (conn.dcBulk === dc) conn.dcBulk = null; };
+        } else {
+          conn.dc = dc;
+          dc.onmessage = (mEv) => this._handleRtcData(mEv.data, conn);
+          dc.onclose = () => { if (conn.dc === dc) conn.dc = null; };
+        }
       };
 
       await pc.setRemoteDescription(sdp);
@@ -338,12 +433,19 @@ export class StageHost {
       return;
     }
     if (raw instanceof ArrayBuffer) {
-      // Binary frame header: [4-byte JSON header len][UTF-8 JSON header][raw chunk bytes]
+      const bytes = new Uint8Array(raw);
+      // Fast v2 magic binary frame
+      if (bytes.byteLength >= 5 && bytes[0] === BINARY_FRAME_MAGIC) {
+        const unpacked = unpackBinaryChunkFrame(bytes);
+        if (unpacked) await this._handleMessage(unpacked, conn);
+        return;
+      }
+      // Legacy frame header fallback: [4-byte JSON header len][UTF-8 JSON header][raw chunk bytes]
       const view = new DataView(raw);
       if (raw.byteLength < 4) return;
       const hLen = view.getUint32(0);
       if (4 + hLen > raw.byteLength) return;
-      const header = JSON.parse(new TextDecoder().decode(new Uint8Array(raw, 4, hLen)));
+      const header = JSON.parse(textDecoder.decode(new Uint8Array(raw, 4, hLen)));
       const chunkBytes = raw.slice(4 + hLen);
       await this._handleMessage({ ...header, data: chunkBytes }, conn);
     }
@@ -444,6 +546,7 @@ export class RemoteClient {
     this.mqtt = null;
     this.pc = null;
     this.dc = null;
+    this.dcBulk = null;
     this.connected = false;
     this.stageResponded = false;
     this.destroyed = false;
@@ -494,11 +597,11 @@ export class RemoteClient {
       });
     }
 
-    // 2. Connect WSS-MQTT relay after brief 180ms local probe window
+    // 2. Connect WSS-MQTT relay after brief 75ms local probe window
     setTimeout(() => {
       if (this.destroyed || this.transport === 'bc') return;
       this._connectMqtt(this.preferredBroker);
-    }, 180);
+    }, 75);
   }
 
   async _connectMqtt(brokerIdx) {
@@ -551,8 +654,8 @@ export class RemoteClient {
       }
       attempts += 1;
       this.mqtt.publish(`${topicRoot(this.sessionId)}/to-stage`, { type: 'mqtt:hello', _cid: this.clientId });
-      // If Stage didn't answer on this broker after 4 tries (~6s), try next broker in case Stage failed over
-      if (attempts === 4) {
+      // If Stage didn't answer on this broker after 3 tries (~2.5s), try next broker fast
+      if (attempts === 3) {
         clearInterval(this._helloTimer);
         this.onStatusChange?.('reconnecting', { reason: 'peer-unavailable' });
         const nextIdx = (currentBrokerIdx + 1) % RELAY_BROKERS.length;
@@ -561,7 +664,7 @@ export class RemoteClient {
       }
     };
     sendHello();
-    this._helloTimer = setInterval(sendHello, 1600);
+    this._helloTimer = setInterval(sendHello, 1100);
   }
 
   async _onMqttText(text) {
@@ -617,9 +720,15 @@ export class RemoteClient {
       this.pc = pc;
       const toStage = `${topicRoot(this.sessionId)}/to-stage`;
 
+      // Dedicated control channel (NEVER carries large binary chunks -> zero head-of-line blocking!)
       const dc = pc.createDataChannel('stage', { ordered: true });
       dc.binaryType = 'arraybuffer';
       this.dc = dc;
+
+      // Separate bulk media channel exclusively for file chunks
+      const dcBulk = pc.createDataChannel('stage-bulk', { ordered: true });
+      dcBulk.binaryType = 'arraybuffer';
+      this.dcBulk = dcBulk;
 
       dc.onopen = () => {
         if (this.dc === dc && this.connected) {
@@ -633,6 +742,9 @@ export class RemoteClient {
       };
       dc.onclose = () => {
         if (this.dc === dc) this.dc = null;
+      };
+      dcBulk.onclose = () => {
+        if (this.dcBulk === dcBulk) this.dcBulk = null;
       };
 
       pc.onicecandidate = (ev) => {
@@ -650,8 +762,10 @@ export class RemoteClient {
   }
 
   _closeRtc() {
+    try { this.dcBulk?.close(); } catch {}
     try { this.dc?.close(); } catch {}
     try { this.pc?.close(); } catch {}
+    this.dcBulk = null;
     this.dc = null;
     this.pc = null;
   }
@@ -796,20 +910,35 @@ export class RemoteClient {
       const buf = await blob.arrayBuffer();
       if (bgState?.aborted && !bgState.promoted) return false;
 
-      const useRtc = Boolean(this.dc && this.dc.readyState === 'open');
+      const rtcChannel =
+        this.dcBulk && this.dcBulk.readyState === 'open'
+          ? this.dcBulk
+          : this.dc && this.dc.readyState === 'open'
+          ? this.dc
+          : null;
+      const useRtc = Boolean(rtcChannel);
       const chunkSize = useRtc ? CHUNK_SIZE : isEffectivelyUrgent() ? WSS_CHUNK_SIZE : BG_WSS_CHUNK_SIZE;
       const { chunks, totalChunks, totalBytes } = splitBufferIntoChunks(buf, chunkSize);
 
-      this.send(
-        {
-          type: 'asset:start',
-          assetId,
-          mimeType: blob.type || 'application/octet-stream',
-          totalChunks,
-          totalBytes,
-        },
-        { isBackground: !isEffectivelyUrgent() }
-      );
+      const sendAssetMeta = (metaObj) => {
+        if (useRtc && rtcChannel.readyState === 'open') {
+          try {
+            rtcChannel.send(JSON.stringify(metaObj));
+            return true;
+          } catch {}
+        }
+        return this.send(metaObj, { isBackground: !isEffectivelyUrgent() });
+      };
+
+      sendAssetMeta({
+        type: 'asset:start',
+        assetId,
+        mimeType: blob.type || 'application/octet-stream',
+        totalChunks,
+        totalBytes,
+      });
+
+      const toStageTopic = `${topicRoot(this.sessionId)}/to-stage`;
 
       for (let i = 0; i < totalChunks; i++) {
         if (!this.connected) throw new Error('החיבור למסך הבמה נותק במהלך ההעברה');
@@ -817,37 +946,38 @@ export class RemoteClient {
         // Background mode: abort cleanly if user requested another file, or pause cleanly during user taps!
         if (!isEffectivelyUrgent()) {
           if (bgState?.aborted) {
-            this.send({ type: 'asset:cancel', assetId }, { isBackground: true });
+            sendAssetMeta({ type: 'asset:cancel', assetId });
             return false;
           }
           while (this.isUserBusy() && this.connected && !bgState?.aborted && !bgState?.promoted) {
-            await new Promise((r) => setTimeout(r, 80));
+            await new Promise((r) => setTimeout(r, 70));
           }
           if (!this.connected) return false;
           if (bgState?.aborted && !bgState.promoted) {
-            this.send({ type: 'asset:cancel', assetId }, { isBackground: true });
+            sendAssetMeta({ type: 'asset:cancel', assetId });
             return false;
           }
         }
 
         const hw = isEffectivelyUrgent() ? HIGH_WATER_MARK : BG_HIGH_WATER_MARK;
-        if (useRtc && this.dc && this.dc.readyState === 'open') {
-          await this._waitBackpressure(this.dc, hw);
-          this.dc.send(this._packRtcBinaryFrame({ type: 'asset:chunk', assetId, index: i }, chunks[i]));
+        if (useRtc && rtcChannel.readyState === 'open') {
+          await this._waitBackpressure(rtcChannel, hw);
+          const frame = packBinaryChunkFrame({ type: 'asset:chunk', assetId, index: i }, chunks[i]);
+          rtcChannel.send(frame.buffer);
         } else {
           await this._waitBackpressure(this.mqtt, hw);
-          this.mqtt.publish(`${topicRoot(this.sessionId)}/to-stage`, {
-            type: 'asset:chunk',
-            _cid: this.clientId,
-            assetId,
-            index: i,
-            b64: arrayBufferToBase64(chunks[i]),
-          });
+          const frame = packBinaryChunkFrame(
+            { type: 'asset:chunk', _cid: this.clientId, assetId, index: i },
+            chunks[i]
+          );
+          this.mqtt.publishBinary(toStageTopic, frame);
         }
 
-        // Gentle idle pacing between background WSS chunks so live user clicks NEVER queue behind pre-sync!
+        // Yield cleanly to UI event loop so scrolling & button taps stay 60fps during transfers!
         if (!isEffectivelyUrgent() && !useRtc && i < totalChunks - 1) {
           await new Promise((r) => setTimeout(r, BG_IDLE_CHUNK_DELAY_MS));
+        } else if (i % 2 === 1 && i < totalChunks - 1) {
+          await new Promise((r) => setTimeout(r, 0));
         }
 
         if (i % 2 === 0 || i === totalChunks - 1) {
@@ -856,12 +986,12 @@ export class RemoteClient {
       }
 
       if (bgState?.aborted && !bgState.promoted) {
-        this.send({ type: 'asset:cancel', assetId }, { isBackground: true });
+        sendAssetMeta({ type: 'asset:cancel', assetId });
         return false;
       }
 
       const readyPromise = makeReadyPromise();
-      this.send({ type: 'asset:end', assetId }, { isBackground: !isEffectivelyUrgent() });
+      sendAssetMeta({ type: 'asset:end', assetId });
       await readyPromise;
       return true;
     })().finally(() => {

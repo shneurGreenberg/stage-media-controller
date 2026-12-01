@@ -1,64 +1,71 @@
 /* ==========================================================================
-   Stage Media Controller — Obsidian Broadcast Console (Impeccable Craft)
-   - Operate-mode instrument aesthetic: neutral matte obsidian + machined hairlines
-   - Flat by default; tactile depth reserved strictly for interactive keycaps & faders
-   - Zero nested cards in the pinned top dock (3 clean hairline-separated console bands)
-   - Zero neon glow halos; crisp LED tally indicator only for active ON-AIR state
-   - Red-green colorblind-safe OKLCH palette: Cobalt/Cerulean + Warm Amber Gold + Lavender
-   - All browser surfaces themed: custom faders, scrollbars, focus-visible rings, tabular-nums
+   Stage Media Controller — High-Contrast Slate Broadcast Console
+   - Zero "dark-on-dark" mud: crisp multi-step slate luminance hierarchy
+     (#0b1220 ground -> #162238 dock -> #213250 cue cards -> #2c4166 raised)
+   - High-visibility borders, pure white primary ink, bright silver secondary ink
+   - 100% Red-Green Colorblind-Safe palette: Vivid Electric Blue + Bright Gold
+     (ON-AIR LIVE) + Lilac Preview (dashed border + eye icon) — ALWAYS paired
+     with distinct icons & text labels
+   - Ultra-fast 60fps mobile rendering: NO heavy backdrop-filter blur, NO permanent
+     will-change on list rows, snappy 90–140ms tactile transitions
    ========================================================================== */
 
 :root {
-  /* Neutral matte obsidian grounds (near-zero chroma — no generic navy/purple soup) */
-  --ground: oklch(11.5% 0.006 250);
-  --deck: oklch(15.2% 0.008 250);
-  --surface: oklch(18.2% 0.009 250);
-  --surface-raised: oklch(21.8% 0.010 250);
-  --recess: oklch(9.2% 0.006 250);
+  /* Distinct Multi-Step Slate Grounds (Big, unmistakable lightness jumps!) */
+  --ground: #0b1220;
+  --deck: #162238;
+  --deck-live: #1c2b47;
+  --deck-music: #121d31;
+  --surface: #213250;
+  --surface-raised: #2d4268;
+  --recess: #09101d;
 
-  /* Machined 1px hairline rules */
-  --rule: oklch(100% 0 0 / 0.085);
-  --rule-strong: oklch(100% 0 0 / 0.16);
+  /* Crisp, Clearly Visible Structural Borders */
+  --rule: rgba(186, 212, 248, 0.24);
+  --rule-strong: rgba(206, 226, 255, 0.42);
 
-  /* High-contrast neutral ink (>15:1 primary, >6.5:1 muted on obsidian) */
-  --ink: oklch(96% 0.004 250);
-  --ink-muted: oklch(71% 0.012 250);
-  --ink-faint: oklch(56% 0.010 250);
+  /* High-Contrast Typography Ink (WCAG AAA primary, AA+ muted) */
+  --ink: #ffffff;
+  --ink-muted: #cbd5e1;
+  --ink-faint: #94a3b8;
 
-  /* Semantic Colorblind-Safe Accents (OKLCH) */
-  /* 1. Broadcast Cobalt / Cerulean — primary action & connected hardware state */
-  --cobalt: oklch(56% 0.165 245);
-  --cobalt-hover: oklch(61% 0.17 245);
-  --cobalt-ink: oklch(78% 0.125 228);
-  --cobalt-tint: oklch(62% 0.14 235 / 0.13);
-  --cobalt-rim: oklch(72% 0.13 230 / 0.46);
+  /* Semantic Colorblind-Safe Accents (High-contrast standard hex/rgba for universal clarity) */
+  /* 1. Electric Cobalt / Sky Blue — primary action & connected hardware state */
+  --cobalt: #2563eb;
+  --cobalt-hover: #3b82f6;
+  --cobalt-border: #60a5fa;
+  --cobalt-ink: #7dd3fc;
+  --cobalt-tint: rgba(56, 189, 248, 0.18);
+  --cobalt-rim: rgba(125, 211, 252, 0.72);
 
-  /* 2. Studio Amber / Kinpaku Gold — "Gold is Jewelry" ON-AIR Live Tally ONLY */
-  --amber: oklch(81% 0.165 82);
-  --amber-vivid: oklch(85% 0.17 84);
-  --on-amber: oklch(14% 0.015 85);
-  --amber-ink: oklch(86% 0.13 84);
-  --amber-tint: oklch(81% 0.165 82 / 0.11);
-  --amber-rim: oklch(81% 0.165 82 / 0.52);
+  /* 2. Luminous Studio Gold — ON-AIR Live Tally ONLY (high contrast dark ink on bright gold!) */
+  --amber: #fbbf24;
+  --amber-vivid: #fcd34d;
+  --amber-border: #fde68a;
+  --on-amber: #0b1220;
+  --amber-ink: #fde047;
+  --amber-tint: rgba(251, 191, 36, 0.18);
+  --amber-rim: rgba(251, 191, 36, 0.85);
 
-  /* 3. Cool Lavender — private phone-only preview (paired with dashed rule + Eye icon) */
-  --preview: oklch(75% 0.115 285);
-  --preview-tint: oklch(70% 0.12 285 / 0.12);
-  --preview-rim: oklch(75% 0.115 285 / 0.5);
+  /* 3. Bright Lilac — private phone-only preview (paired with dashed rule + Eye icon) */
+  --preview: #d8b4fe;
+  --preview-tint: rgba(192, 132, 252, 0.2);
+  --preview-rim: rgba(216, 180, 254, 0.82);
 
-  /* 4. Crisp Crimson — destructive confirmation ONLY (always paired with icon + text) */
-  --danger: oklch(56% 0.205 20);
-  --danger-hover: oklch(61% 0.21 20);
-  --danger-tint: oklch(56% 0.205 20 / 0.14);
-  --danger-rim: oklch(62% 0.19 20 / 0.52);
+  /* 4. Vivid Rose-Crimson — destructive confirmation ONLY (always paired with icon + text) */
+  --danger: #e11d48;
+  --danger-hover: #f43f5e;
+  --danger-border: #fb7185;
+  --danger-tint: rgba(225, 29, 72, 0.22);
+  --danger-rim: rgba(251, 113, 133, 0.78);
 
-  /* Tactile Hardware Depth Tokens (Machined Keycaps & Recessed Tracks) */
-  --cap-lift: inset 0 1px 0 oklch(100% 0 0 / 0.14), 0 1px 2px oklch(0% 0 0 / 0.45);
-  --cap-lift-bright: inset 0 1px 0 oklch(100% 0 0 / 0.24), 0 1px 3px oklch(0% 0 0 / 0.42);
-  --cap-press: inset 0 1.5px 3px oklch(0% 0 0 / 0.55);
-  --track-recess: inset 0 1.5px 3px oklch(0% 0 0 / 0.65), inset 0 -1px 0 oklch(100% 0 0 / 0.06);
-  --led-amber: 0 0 0 1px oklch(0% 0 0 / 0.45), 0 0 6px oklch(81% 0.165 82 / 0.7);
-  --led-cobalt: 0 0 0 1px oklch(0% 0 0 / 0.45), 0 0 5px oklch(74% 0.14 230 / 0.65);
+  /* Lightweight Tactile Depth Tokens */
+  --cap-lift: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 1px 2px rgba(0, 0, 0, 0.35);
+  --cap-lift-bright: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 1px 3px rgba(0, 0, 0, 0.35);
+  --cap-press: inset 0 1.5px 3px rgba(0, 0, 0, 0.5);
+  --track-recess: inset 0 1.5px 3px rgba(0, 0, 0, 0.55);
+  --led-amber: 0 0 0 1px rgba(0, 0, 0, 0.45), 0 0 6px rgba(251, 191, 36, 0.75);
+  --led-cobalt: 0 0 0 1px rgba(0, 0, 0, 0.45), 0 0 6px rgba(125, 211, 252, 0.75);
 
   /* Deliberate 4px Spacing Scale & Shape Tokens */
   --sp-1: 4px;
@@ -121,7 +128,7 @@ textarea {
 
 input::selection,
 textarea::selection {
-  background: oklch(56% 0.165 245 / 0.42);
+  background: rgba(59, 130, 246, 0.45);
   color: var(--ink);
 }
 
@@ -132,7 +139,7 @@ textarea::selection {
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: oklch(30% 0.01 250) transparent;
+  scrollbar-color: #3b5278 transparent;
 }
 
 ::-webkit-scrollbar {
@@ -145,12 +152,12 @@ textarea::selection {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: oklch(28% 0.01 250);
+  background: #3b5278;
   border-radius: var(--r-pill);
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: oklch(36% 0.012 250);
+  background: #5271a3;
 }
 
 body.is-reordering-active,
@@ -209,8 +216,8 @@ body.is-reordering-active .main-content {
   z-index: 40;
   padding-top: env(safe-area-inset-top, 0px);
   background: var(--deck);
-  border-bottom: 1px solid var(--rule-strong);
-  box-shadow: 0 10px 28px oklch(0% 0 0 / 0.45);
+  border-bottom: 2px solid var(--rule-strong);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.42);
   display: flex;
   flex-direction: column;
 }
@@ -272,7 +279,7 @@ body.is-reordering-active .main-content {
 
 .conn-chip.is-offline {
   border-style: dashed;
-  border-color: oklch(72% 0.015 250 / 0.55);
+  border-color: rgba(203, 213, 225, 0.65);
   color: var(--ink-muted);
 }
 
@@ -402,20 +409,21 @@ body.is-reordering-active .main-content {
   white-space: nowrap;
 }
 
-/* Band 2: Program Tally & Master Background Band (Flat machined band, NOT nested card) */
+/* Band 2: Program Tally & Master Background Band */
 .live-card {
   border-top: 1px solid var(--rule);
   padding: 10px var(--sp-3);
-  background: transparent;
+  background: var(--deck-live);
   display: flex;
   flex-direction: column;
   gap: 10px;
-  transition: background 200ms ease, border-color 200ms ease;
+  transition: background 120ms ease, border-color 120ms ease;
 }
 
 .live-card.is-live {
-  background: var(--amber-tint);
+  background: #2f2612;
   border-top-color: var(--amber-rim);
+  box-shadow: inset 3px 0 0 var(--amber);
 }
 
 .live-header {
@@ -445,16 +453,16 @@ body.is-reordering-active .main-content {
   letter-spacing: 0.02em;
 }
 
-/* Studio Amber Tally — Gold is Jewelry, high contrast dark ink on solid gold! */
+/* Studio Gold Tally — ultra-high contrast dark ink on bright gold! */
 .badge-live {
   background: var(--amber);
   color: var(--on-amber);
-  border: 1px solid oklch(88% 0.14 84);
+  border: 1px solid var(--amber-border);
 }
 
 .badge-idle {
-  background: var(--surface);
-  color: var(--ink-muted);
+  background: var(--surface-raised);
+  color: var(--ink);
   border: 1px solid var(--rule-strong);
 }
 
@@ -500,7 +508,7 @@ body.is-reordering-active .main-content {
 .btn-clear {
   background: var(--amber);
   color: var(--on-amber);
-  border: 1px solid oklch(88% 0.14 84);
+  border: 1px solid var(--amber-border);
   box-shadow: var(--cap-lift-bright);
   min-height: 36px;
   padding: 0 12px;
@@ -519,28 +527,29 @@ body.is-reordering-active .main-content {
   gap: 8px;
   padding-top: 9px;
   border-top: 1px solid var(--rule);
-  animation: panelFadeIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: panelFadeIn 120ms ease-out;
 }
 
 @keyframes panelFadeIn {
-  from { opacity: 0; transform: translateY(-3px); }
+  from { opacity: 0; transform: translateY(-2px); }
   to { opacity: 1; transform: translateY(0); }
 }
 
-/* Band 3: Background Music Aux Strip (Flat hairline-separated console band) */
+/* Band 3: Background Music Aux Strip */
 .music-strip {
   border-top: 1px solid var(--rule);
   padding: 9px var(--sp-3) 10px;
-  background: oklch(13.5% 0.007 250);
+  background: var(--deck-music);
   display: flex;
   flex-direction: column;
   gap: 7px;
-  transition: background 200ms ease, border-color 200ms ease;
+  transition: background 120ms ease, border-color 120ms ease;
 }
 
 .music-strip.is-playing {
-  background: oklch(15% 0.016 238);
+  background: #132c4e;
   border-top-color: var(--cobalt-rim);
+  box-shadow: inset 3px 0 0 var(--cobalt-ink);
 }
 
 .music-empty-row {
@@ -709,14 +718,14 @@ body.is-reordering-active .main-content {
 }
 
 .m-btn:disabled {
-  opacity: 0.34;
+  opacity: 0.48;
   cursor: not-allowed;
   box-shadow: none;
 }
 
 .m-btn-primary {
   background: var(--cobalt);
-  border-color: oklch(68% 0.14 240);
+  border-color: var(--cobalt-border);
   box-shadow: var(--cap-lift-bright);
   color: #ffffff;
 }
@@ -771,13 +780,13 @@ body.is-reordering-active .main-content {
 .range-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
-  background: var(--ink);
-  border: 2px solid var(--cobalt);
-  box-shadow: 0 1px 4px oklch(0% 0 0 / 0.55);
-  transition: transform 110ms ease, background 130ms ease;
+  background: #ffffff;
+  border: 2.5px solid var(--cobalt-hover);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  transition: transform 90ms ease;
 }
 
 .range-slider::-webkit-slider-thumb:active {
@@ -785,12 +794,12 @@ body.is-reordering-active .main-content {
 }
 
 .range-slider::-moz-range-thumb {
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
-  background: var(--ink);
-  border: 2px solid var(--cobalt);
-  box-shadow: 0 1px 4px oklch(0% 0 0 / 0.55);
+  background: #ffffff;
+  border: 2.5px solid var(--cobalt-hover);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
 }
 
 /* ==========================================================================
@@ -825,7 +834,7 @@ body.is-reordering-active .main-content {
 
 .btn-primary {
   background: var(--cobalt);
-  border-color: oklch(68% 0.14 240);
+  border-color: var(--cobalt-border);
   color: #ffffff;
   box-shadow: var(--cap-lift-bright);
 }
@@ -851,7 +860,7 @@ body.is-reordering-active .main-content {
 
 .btn-danger {
   background: var(--danger);
-  border-color: oklch(64% 0.19 20);
+  border-color: var(--danger-border);
   box-shadow: var(--cap-lift-bright);
   color: #ffffff;
   font-weight: 700;
@@ -865,11 +874,11 @@ body.is-reordering-active .main-content {
   width: 100%;
   background: var(--danger-tint);
   border: 1px solid var(--danger-rim);
-  color: oklch(91% 0.06 18);
+  color: #fecdd3;
 }
 
 .btn-danger-outline:hover:not(:disabled) {
-  background: oklch(56% 0.205 20 / 0.24);
+  background: rgba(225, 29, 72, 0.34);
 }
 
 .btn-flex { flex: 1; }
@@ -988,7 +997,7 @@ body.is-reordering-active .main-content {
 
 .btn-slide-next {
   background: var(--cobalt);
-  border-color: oklch(68% 0.14 240);
+  border-color: var(--cobalt-border);
   box-shadow: var(--cap-lift-bright);
   color: #ffffff;
 }
@@ -1167,7 +1176,7 @@ body.is-reordering-active .main-content {
   right: 8px;
   padding: 3px 9px;
   border-radius: var(--r-xs);
-  background: oklch(10% 0.006 250 / 0.88);
+  background: rgba(11, 18, 32, 0.9);
   border: 1px solid var(--rule-strong);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -1248,7 +1257,7 @@ body.is-reordering-active .main-content {
   right: 4px;
   padding: 1px 5px;
   border-radius: 4px;
-  background: oklch(10% 0.006 250 / 0.88);
+  background: rgba(11, 18, 32, 0.9);
   color: var(--ink);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -1275,7 +1284,7 @@ body.is-reordering-active .main-content {
   font-size: var(--text-base);
   font-weight: 700;
   background: var(--cobalt);
-  border-color: oklch(68% 0.14 240);
+  border-color: var(--cobalt-border);
   box-shadow: var(--cap-lift-bright);
   color: #ffffff;
 }
@@ -1402,7 +1411,8 @@ body.is-reordering-active .main-content {
 .drag-ghost {
   border-radius: var(--r-card);
   overflow: hidden;
-  box-shadow: 0 20px 44px oklch(0% 0 0 / 0.65), 0 0 0 1.5px var(--cobalt-ink);
+  will-change: transform;
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.62), 0 0 0 2px var(--cobalt-ink);
 }
 
 .drag-ghost .swipe-surface {
@@ -1430,6 +1440,10 @@ body.is-reordering-active .main-content {
 .swipe-item.swipe-dragging .swipe-actions {
   visibility: visible;
   pointer-events: auto;
+}
+
+.swipe-item.swipe-dragging .swipe-surface {
+  will-change: transform;
 }
 
 .swipe-actions-inner {
@@ -1462,7 +1476,7 @@ body.is-reordering-active .main-content {
   font-size: var(--text-xs);
 }
 
-.swipe-confirm-btn:active { background: oklch(48% 0.2 20); }
+.swipe-confirm-btn:active { background: #be123c; }
 
 .swipe-rename-btn {
   flex: 1;
@@ -1471,7 +1485,7 @@ body.is-reordering-active .main-content {
   font-size: var(--text-xs);
 }
 
-.swipe-rename-btn:active { background: oklch(48% 0.16 245); }
+.swipe-rename-btn:active { background: #1d4ed8; }
 
 .swipe-cancel-btn {
   flex: 0.85;
@@ -1480,35 +1494,36 @@ body.is-reordering-active .main-content {
   font-size: var(--text-xs);
 }
 
-/* Foreground Cue Row Surface (Clean 1px border, NO ghost-card shadow, inert on body tap) */
+/* Foreground Cue Row Surface — Crisp elevated slate card over deep ground (ZERO dark-on-dark mud!) */
 .swipe-surface {
   position: relative;
   z-index: 2;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9px 10px;
-  background: var(--deck);
-  border: 1px solid var(--rule);
+  padding: 10px 11px;
+  background: var(--surface);
+  border: 1.5px solid var(--rule);
   border-radius: var(--r-card);
   cursor: default;
-  will-change: transform;
-  transition: background 140ms ease, border-color 160ms ease;
+  transition: background 100ms ease, border-color 110ms ease;
 }
 
 .swipe-surface:hover {
-  background: var(--surface);
+  background: var(--surface-raised);
   border-color: var(--rule-strong);
 }
 
 .swipe-item.is-live .swipe-surface {
-  border-color: var(--amber-rim);
-  background: oklch(18% 0.025 82);
+  border-color: var(--amber);
+  background: #332914;
+  box-shadow: inset 3px 0 0 var(--amber);
 }
 
 .swipe-item.is-preview .swipe-surface {
   border-color: var(--preview-rim);
   border-style: dashed;
+  background: #231e3c;
 }
 
 /* Row Thumbnail */
@@ -1600,17 +1615,19 @@ body.is-reordering-active .main-content {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 6px;
+  padding: 2px 7px;
   border-radius: var(--r-xs);
   font-size: 11px;
-  font-weight: 600;
-  background: var(--surface);
+  font-weight: 700;
+  background: var(--deck);
   color: var(--ink-muted);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-strong);
 }
 
-.type-pill.type-deck { color: var(--cobalt-ink); }
-.type-pill.type-video { color: var(--amber-ink); }
+.type-pill.type-deck { color: var(--cobalt-ink); border-color: rgba(125, 211, 252, 0.45); }
+.type-pill.type-video { color: var(--amber-ink); border-color: rgba(253, 224, 71, 0.45); }
+.type-pill.type-image { color: #e2e8f0; }
+.type-pill.type-link { color: var(--preview); border-color: rgba(216, 180, 254, 0.45); }
 
 .state-pill {
   display: inline-flex;
@@ -1668,17 +1685,17 @@ body.is-reordering-active .main-content {
   box-shadow: var(--cap-press);
 }
 
-/* Dedicated Machined Cue Play Keycap on EVERY Tile */
+/* Dedicated High-Contrast Play Button on EVERY Tile */
 .row-play-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
   min-height: 40px;
-  min-width: 76px;
+  min-width: 78px;
   padding: 0 12px;
   border-radius: var(--r-btn);
-  border: 1px solid oklch(68% 0.14 240);
+  border: 1px solid var(--cobalt-border);
   background: var(--cobalt);
   box-shadow: var(--cap-lift-bright);
   color: #ffffff;
@@ -1687,7 +1704,7 @@ body.is-reordering-active .main-content {
   font-weight: 700;
   cursor: pointer;
   flex-shrink: 0;
-  transition: transform 80ms ease, background 140ms ease, border-color 140ms ease, box-shadow 80ms ease;
+  transition: transform 70ms ease, background 100ms ease, border-color 100ms ease;
 }
 
 .row-play-btn:hover {
@@ -1699,9 +1716,14 @@ body.is-reordering-active .main-content {
   box-shadow: var(--cap-press);
 }
 
+.row-play-btn.is-loading {
+  opacity: 0.72;
+  pointer-events: none;
+}
+
 .row-play-btn.is-live-btn {
   background: var(--amber);
-  border-color: oklch(88% 0.14 84);
+  border-color: var(--amber-border);
   color: var(--on-amber);
 }
 
@@ -1780,19 +1802,17 @@ body.is-reordering-active .main-content {
 }
 
 /* ==========================================================================
-   BOTTOM SHEET DIALOG
+   BOTTOM SHEET DIALOG (Zero backdrop-filter blur -> instant 60fps on mobile!)
    ========================================================================== */
 .sheet-backdrop {
   position: fixed;
   inset: 0;
   z-index: 80;
-  background: oklch(4% 0.005 250 / 0.74);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: rgba(5, 9, 18, 0.78);
   display: flex;
   align-items: flex-end;
   justify-content: center;
-  animation: backdropIn 160ms ease;
+  animation: backdropIn 100ms ease-out;
 }
 
 @keyframes backdropIn {
@@ -1806,18 +1826,18 @@ body.is-reordering-active .main-content {
   max-height: 86dvh;
   overflow-y: auto;
   background: var(--deck);
-  border-top: 1px solid var(--rule-strong);
+  border-top: 2px solid var(--rule-strong);
   border-radius: var(--r-sheet) var(--r-sheet) 0 0;
   padding: 10px var(--sp-4) calc(24px + env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   gap: 14px;
-  box-shadow: 0 -16px 40px oklch(0% 0 0 / 0.6);
-  animation: sheetUp 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  box-shadow: 0 -12px 32px rgba(0, 0, 0, 0.55);
+  animation: sheetUp 140ms cubic-bezier(0.2, 0.9, 0.3, 1);
 }
 
 @keyframes sheetUp {
-  from { transform: translateY(28px); opacity: 0.7; }
+  from { transform: translateY(18px); opacity: 0.85; }
   to { transform: translateY(0); opacity: 1; }
 }
 
@@ -2041,7 +2061,7 @@ body.is-reordering-active .main-content {
   border-radius: var(--r-xs);
   border: 1px solid var(--danger-rim);
   background: var(--danger-tint);
-  color: oklch(86% 0.1 18);
+  color: #fecdd3;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2145,7 +2165,7 @@ body.is-reordering-active .main-content {
   gap: 9px;
   font-size: var(--text-sm);
   font-weight: 600;
-  color: oklch(93% 0.04 18);
+  color: #ffe4e6;
 }
 
 .inline-confirm-btns { display: flex; gap: 8px; }
@@ -2163,14 +2183,14 @@ body.is-reordering-active .main-content {
   padding: 9px 16px;
   border-radius: var(--r-btn);
   background: var(--surface-raised);
-  border: 1px solid var(--cobalt-rim);
+  border: 1.5px solid var(--cobalt-ink);
   color: var(--ink);
   font-size: var(--text-sm);
-  font-weight: 600;
-  box-shadow: 0 10px 28px oklch(0% 0 0 / 0.55);
+  font-weight: 700;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.55);
   max-width: 90vw;
   text-align: center;
-  animation: toastPop 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: toastPop 120ms ease-out;
 }
 
 @keyframes toastPop {

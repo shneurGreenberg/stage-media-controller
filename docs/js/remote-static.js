@@ -202,6 +202,21 @@ let isDraggingYtVolume = false;
 let toastTimer = null;
 
 // --- Helpers ---
+function setIconIfChanged(el, iconName, size = 15) {
+  if (!el) return;
+  const key = `${iconName}:${size}`;
+  if (el.dataset.icKey === key) return;
+  el.dataset.icKey = key;
+  el.innerHTML = svgIcon(iconName, size);
+}
+
+/** Apply an instant 0ms optimistic state update on the phone before Stage's authoritative sync returns. */
+function applyOptimisticState(mutator) {
+  if (!stageState) return;
+  mutator(stageState);
+  renderStageState();
+}
+
 function showToast(msg) {
   toastEl.textContent = msg;
   toastEl.classList.remove('hidden');
@@ -744,7 +759,10 @@ async function deleteBackgroundById(bgId) {
 
 async function activateBackground(bg) {
   library.activeBackgroundId = bg.isDefault ? null : bg.id;
-  await saveLibrary(library);
+  applyOptimisticState((st) => {
+    st.masterBackgroundAssetId = bg.isDefault ? null : bg.assetId;
+  });
+  const savePromise = saveLibrary(library);
   if (client?.connected) {
     if (bg.isDefault) {
       client.send({ type: 'remote:set-background', assetId: null });
@@ -756,6 +774,7 @@ async function activateBackground(bg) {
       if (ok) client.send({ type: 'remote:set-background', assetId: bg.assetId });
     }
   }
+  await savePromise;
   showToast('הרקע הראשי עודכן');
   renderDockControls();
 }
@@ -1158,8 +1177,14 @@ fileUploadInput.addEventListener('change', async () => {
 });
 
 // --- Top Dock Controls (QR, Clear, Live Deck, Unified Video + YouTube, Background Music) ---
-qrToggleBtn.addEventListener('click', () => client?.send({ type: 'remote:toggle-qr' }));
+qrToggleBtn.addEventListener('click', () => {
+  applyOptimisticState((st) => { st.showQr = !st.showQr; });
+  client?.send({ type: 'remote:toggle-qr' });
+});
 clearToBgBtn.addEventListener('click', () => {
+  applyOptimisticState((st) => {
+    st.visual = { ...(st.visual || {}), type: 'idle', itemId: null, title: '', assetId: null, playing: false };
+  });
   client?.send({ type: 'remote:clear-visual' });
   showToast('חוזר לרקע הראשי');
 });
@@ -1168,8 +1193,37 @@ async function pushDeckSlideLive(deck, slideIndex) {
   if (!deck || !deck.slides.length) return;
   const idx = Math.max(0, Math.min(slideIndex, deck.slides.length - 1));
   const slide = deck.slides[idx];
+  const alreadyCached = stageCachedAssets.has(slide.assetId);
+  if (alreadyCached) {
+    applyOptimisticState((st) => {
+      st.visual = {
+        ...(st.visual || {}),
+        type: 'deck',
+        itemId: deck.id,
+        title: deck.title,
+        assetId: slide.assetId,
+        slideIndex: idx,
+        slideCount: deck.slides.length,
+        playing: false,
+      };
+    });
+  }
   const ok = await ensureAssetOnStage(slide.assetId, `שקף ${idx + 1}`, true, { urgent: true });
   if (!ok) return;
+  if (!alreadyCached) {
+    applyOptimisticState((st) => {
+      st.visual = {
+        ...(st.visual || {}),
+        type: 'deck',
+        itemId: deck.id,
+        title: deck.title,
+        assetId: slide.assetId,
+        slideIndex: idx,
+        slideCount: deck.slides.length,
+        playing: false,
+      };
+    });
+  }
   client.send({
     type: 'remote:go-live',
     visualType: 'deck',
@@ -1199,8 +1253,11 @@ openLiveDeckPreviewBtn.addEventListener('click', () => {
   openPreview('deck', stageState.visual.itemId, stageState.visual.slideIndex || 0);
 });
 
-// Unified Video + YouTube Control Handlers
+// Unified Video + YouTube Control Handlers (with 0ms optimistic state + throttled sliders)
 videoPlayPauseBtn.addEventListener('click', () => {
+  applyOptimisticState((st) => {
+    if (st.visual) st.visual.playing = !st.visual.playing;
+  });
   if (isLiveYoutube()) {
     client?.send({ type: 'remote:yt-control', action: 'toggle' });
   } else {
@@ -1209,6 +1266,12 @@ videoPlayPauseBtn.addEventListener('click', () => {
 });
 
 videoRestartBtn.addEventListener('click', () => {
+  applyOptimisticState((st) => {
+    if (st.visual) {
+      st.visual.currentTime = 0;
+      st.visual.playing = true;
+    }
+  });
   if (isLiveYoutube()) {
     client?.send({ type: 'remote:yt-control', action: 'restart' });
   } else {
@@ -1218,9 +1281,11 @@ videoRestartBtn.addEventListener('click', () => {
 
 videoMuteBtn.addEventListener('click', () => {
   if (isLiveYoutube()) {
-    const muted = Boolean(stageState?.visual?.ytMuted);
-    client?.send({ type: 'remote:yt-control', action: muted ? 'unmute' : 'mute' });
+    const nextMuted = !Boolean(stageState?.visual?.ytMuted);
+    applyOptimisticState((st) => { if (st.visual) st.visual.ytMuted = nextMuted; });
+    client?.send({ type: 'remote:yt-control', action: nextMuted ? 'mute' : 'unmute' });
   } else {
+    applyOptimisticState((st) => { if (st.visual) st.visual.muted = !st.visual.muted; });
     client?.send({ type: 'remote:video-control', action: 'mute' });
   }
 });
@@ -1237,13 +1302,32 @@ videoSeekSlider.addEventListener('change', () => {
   }
 });
 
+let ytVolThrottleTimer = null;
+let lastYtVolSentAt = 0;
+function sendYtVolumeThrottled(val, immediate = false) {
+  clearTimeout(ytVolThrottleTimer);
+  const now = Date.now();
+  if (immediate || now - lastYtVolSentAt >= 80) {
+    lastYtVolSentAt = now;
+    client?.send({ type: 'remote:yt-control', action: 'volume', value: val });
+  } else {
+    ytVolThrottleTimer = setTimeout(() => {
+      lastYtVolSentAt = Date.now();
+      client?.send({ type: 'remote:yt-control', action: 'volume', value: val });
+    }, 80);
+  }
+}
+
 ytVolumeSlider.addEventListener('pointerdown', () => { isDraggingYtVolume = true; });
 ytVolumeSlider.addEventListener('input', () => {
   const val = Number(ytVolumeSlider.value);
   ytVolumePct.textContent = `${val}%`;
-  client?.send({ type: 'remote:yt-control', action: 'volume', value: val });
+  sendYtVolumeThrottled(val, false);
 });
-ytVolumeSlider.addEventListener('change', () => { isDraggingYtVolume = false; });
+ytVolumeSlider.addEventListener('change', () => {
+  isDraggingYtVolume = false;
+  sendYtVolumeThrottled(Number(ytVolumeSlider.value), true);
+});
 
 // Background Music Controls (File OR YouTube Audio-Only!)
 audioPlayPauseBtn.addEventListener('click', async () => {
@@ -1253,6 +1337,13 @@ audioPlayPauseBtn.addEventListener('click', async () => {
   }
   const stageHasAudio = Boolean(stageState?.audio?.assetId || stageState?.audio?.url);
   if (stageHasAudio) {
+    applyOptimisticState((st) => {
+      if (st.audio) {
+        st.audio.playing = !(st.audio.playing && !st.audio.fadingOut);
+        st.audio.fadingOut = false;
+        st.audio.pausedByVideo = false;
+      }
+    });
     client.send({ type: 'remote:audio-control', action: 'toggle' });
     return;
   }
@@ -1265,19 +1356,53 @@ audioPlayPauseBtn.addEventListener('click', async () => {
 });
 
 audioFadeBtn.addEventListener('click', () => {
+  applyOptimisticState((st) => { if (st.audio) st.audio.fadingOut = true; });
   client?.send({ type: 'remote:audio-control', action: 'fade-out' });
   showToast('דועך את מוזיקת הרקע בהדרגה...');
 });
-audioLoopBtn.addEventListener('click', () => client?.send({ type: 'remote:audio-control', action: 'loop' }));
-audioStopBtn.addEventListener('click', () => client?.send({ type: 'remote:audio-control', action: 'stop' }));
+audioLoopBtn.addEventListener('click', () => {
+  applyOptimisticState((st) => { if (st.audio) st.audio.loop = st.audio.loop === false; });
+  client?.send({ type: 'remote:audio-control', action: 'loop' });
+});
+audioStopBtn.addEventListener('click', () => {
+  applyOptimisticState((st) => {
+    if (st.audio) {
+      st.audio.playing = false;
+      st.audio.fadingOut = false;
+      st.audio.fadingIn = false;
+      st.audio.pausedByVideo = false;
+      st.audio.currentTime = 0;
+    }
+  });
+  client?.send({ type: 'remote:audio-control', action: 'stop' });
+});
+
+let bgmVolThrottleTimer = null;
+let lastBgmVolSentAt = 0;
+function sendBgmVolumeThrottled(val, immediate = false) {
+  clearTimeout(bgmVolThrottleTimer);
+  const now = Date.now();
+  if (immediate || now - lastBgmVolSentAt >= 80) {
+    lastBgmVolSentAt = now;
+    client?.send({ type: 'remote:audio-control', action: 'volume', value: val });
+  } else {
+    bgmVolThrottleTimer = setTimeout(() => {
+      lastBgmVolSentAt = Date.now();
+      client?.send({ type: 'remote:audio-control', action: 'volume', value: val });
+    }, 80);
+  }
+}
 
 audioVolumeSlider.addEventListener('pointerdown', () => { isDraggingVolume = true; });
 audioVolumeSlider.addEventListener('input', () => {
   const val = Number(audioVolumeSlider.value);
   audioVolumePct.textContent = `${Math.round(val * 100)}%`;
-  client?.send({ type: 'remote:audio-control', action: 'volume', value: val });
+  sendBgmVolumeThrottled(val, false);
 });
-audioVolumeSlider.addEventListener('change', () => { isDraggingVolume = false; });
+audioVolumeSlider.addEventListener('change', () => {
+  isDraggingVolume = false;
+  sendBgmVolumeThrottled(Number(audioVolumeSlider.value), true);
+});
 
 // --- Local Preview Panel (Phone-only slide inspector for Decks) ---
 function openPreview(type, itemId, slideIndex = 0) {
@@ -1329,48 +1454,73 @@ previewStageBox.addEventListener('touchend', (e) => {
   }
 }, { passive: true });
 
-async function playEntryLive(entry, slideIndex = 0) {
-  if (entry.type === 'deck') {
-    await pushDeckSlideLive(entry.item, slideIndex);
-    showToast(`שקף ${slideIndex + 1} מוצג על המסך`);
-  } else if (entry.type === 'image') {
-    const ok = await ensureAssetOnStage(entry.item.assetId, 'תמונה', true, { urgent: true, optimizeIfHeavyImage: true });
-    if (ok) {
+async function playEntryLive(entry, slideIndex = 0, triggerBtn = null) {
+  if (!client?.connected) {
+    showToast('לא מחובר למסך');
+    return;
+  }
+  if (triggerBtn) triggerBtn.classList.add('is-loading');
+  try {
+    if (entry.type === 'deck') {
+      await pushDeckSlideLive(entry.item, slideIndex);
+      showToast(`שקף ${slideIndex + 1} מוצג על המסך`);
+    } else if (entry.type === 'image') {
+      const ok = await ensureAssetOnStage(entry.item.assetId, 'תמונה', true, { urgent: true, optimizeIfHeavyImage: true });
+      if (ok) {
+        applyOptimisticState((st) => {
+          st.visual = { ...(st.visual || {}), type: 'image', itemId: entry.id, title: entry.item.title, assetId: entry.item.assetId };
+        });
+        client.send({
+          type: 'remote:go-live',
+          visualType: 'image',
+          itemId: entry.id,
+          title: entry.item.title,
+          assetId: entry.item.assetId,
+        });
+        showToast('התמונה מוצגת על המסך');
+      }
+    } else if (entry.type === 'video') {
+      previewVideo.pause();
+      const ok = await ensureAssetOnStage(entry.item.assetId, 'סרטון', true, { urgent: true });
+      if (ok) {
+        applyOptimisticState((st) => {
+          st.visual = { ...(st.visual || {}), type: 'video', itemId: entry.id, title: entry.item.title, assetId: entry.item.assetId, playing: true, currentTime: 0 };
+        });
+        client.send({
+          type: 'remote:go-live',
+          visualType: 'video',
+          itemId: entry.id,
+          title: entry.item.title,
+          assetId: entry.item.assetId,
+        });
+        showToast('הסרטון הופעל על המסך');
+      }
+    } else if (entry.type === 'link') {
+      const info = classifyUrl(entry.item.url);
+      applyOptimisticState((st) => {
+        st.visual = {
+          ...(st.visual || {}),
+          type: info.kind === 'video' ? 'video' : 'link',
+          itemId: entry.id,
+          title: entry.item.title,
+          url: entry.item.url,
+          linkKind: info.kind,
+          linkNote: '',
+          playing: info.kind === 'youtube' || info.kind === 'video',
+          currentTime: 0,
+        };
+      });
       client.send({
-        type: 'remote:go-live',
-        visualType: 'image',
+        type: 'remote:open-link',
         itemId: entry.id,
         title: entry.item.title,
-        assetId: entry.item.assetId,
+        url: entry.item.url,
+        mode: entry.item.mode || 'auto',
       });
-      showToast('התמונה מוצגת על המסך');
+      showToast('הקישור נשלח למסך');
     }
-  } else if (entry.type === 'video') {
-    previewVideo.pause();
-    const ok = await ensureAssetOnStage(entry.item.assetId, 'סרטון', true, { urgent: true });
-    if (ok) {
-      client.send({
-        type: 'remote:go-live',
-        visualType: 'video',
-        itemId: entry.id,
-        title: entry.item.title,
-        assetId: entry.item.assetId,
-      });
-      showToast('הסרטון הופעל על המסך');
-    }
-  } else if (entry.type === 'link') {
-    if (!client?.connected) {
-      showToast('לא מחובר למסך');
-      return;
-    }
-    client.send({
-      type: 'remote:open-link',
-      itemId: entry.id,
-      title: entry.item.title,
-      url: entry.item.url,
-      mode: entry.item.mode || 'auto',
-    });
-    showToast('הקישור נשלח למסך');
+  } finally {
+    if (triggerBtn) triggerBtn.classList.remove('is-loading');
   }
 }
 
@@ -1497,10 +1647,11 @@ function updateVideoProgressUI(currentTime, duration, playing, muted) {
     videoSeekSlider.max = String(Math.max(1, duration || 0));
     videoSeekSlider.value = String(Math.min(currentTime || 0, Math.max(1, duration || 0)));
   }
-  videoPlayIcon.innerHTML = svgIcon(playing ? 'pause' : 'play', 15);
-  videoPlayLabel.textContent = playing ? 'השהה' : 'נגן';
+  setIconIfChanged(videoPlayIcon, playing ? 'pause' : 'play', 15);
+  const nextLbl = playing ? 'השהה' : 'נגן';
+  if (videoPlayLabel.textContent !== nextLbl) videoPlayLabel.textContent = nextLbl;
   if (typeof muted === 'boolean') {
-    videoMuteIcon.innerHTML = svgIcon(muted ? 'mute' : 'volume', 15);
+    setIconIfChanged(videoMuteIcon, muted ? 'mute' : 'volume', 15);
     videoMuteBtn.classList.toggle('is-muted', muted);
   }
 }
@@ -1565,7 +1716,7 @@ function renderDockControls() {
     audioStopBtn.disabled = !stageHasTrack || (!aud.playing && !aud.pausedByVideo);
     audioFadeBtn.disabled = !stageHasTrack || !aud.playing || Boolean(aud.fadingOut);
     audioLoopBtn.classList.toggle('loop-on', aud.loop !== false);
-    audioPlayIcon.innerHTML = svgIcon(aud.playing ? 'pause' : 'play', 14);
+    setIconIfChanged(audioPlayIcon, aud.playing ? 'pause' : 'play', 14);
 
     if (!stageHasTrack) {
       audioTrackMeta.textContent = isYt ? 'YouTube שמע · הקש ▶ לניגון' : 'מוכן במסך · הקש ▶ לניגון';
@@ -1611,18 +1762,18 @@ function renderStageState() {
 
   if (!isLive) {
     liveBadge.className = 'status-badge badge-idle';
-    if (badgeIconWrap) badgeIconWrap.innerHTML = svgIcon('background', 13);
+    setIconIfChanged(badgeIconWrap, 'background', 13);
     liveBadgeText.textContent = 'רקע ראשי';
     const activeBgObj = library.backgrounds.find((b) => b.assetId === stageState.masterBackgroundAssetId);
     liveTitle.textContent = activeBgObj ? `רקע פעיל: ${activeBgObj.title}` : 'המסך מציג את הרקע הראשי';
   } else if (vis.type === 'image') {
     liveBadge.className = 'status-badge badge-live';
-    if (badgeIconWrap) badgeIconWrap.innerHTML = svgIcon('radio', 13);
+    setIconIfChanged(badgeIconWrap, 'radio', 13);
     liveBadgeText.textContent = 'בשידור חי · LIVE';
     liveTitle.textContent = vis.title;
   } else if (vis.type === 'deck') {
     liveBadge.className = 'status-badge badge-live';
-    if (badgeIconWrap) badgeIconWrap.innerHTML = svgIcon('radio', 13);
+    setIconIfChanged(badgeIconWrap, 'radio', 13);
     liveBadgeText.textContent = 'מצגת בשידור · LIVE';
     liveTitle.textContent = vis.title;
     liveDeckControls.classList.remove('hidden');
@@ -1634,7 +1785,7 @@ function renderStageState() {
     if (deck) renderPresenterStrip(deck, vis.slideIndex || 0);
   } else if (vis.type === 'link') {
     liveBadge.className = 'status-badge badge-live';
-    if (badgeIconWrap) badgeIconWrap.innerHTML = svgIcon('radio', 13);
+    setIconIfChanged(badgeIconWrap, 'radio', 13);
     liveBadgeText.textContent = vis.linkKind === 'youtube' ? 'YouTube בשידור · LIVE' : 'קישור בשידור · LIVE';
     liveTitle.textContent =
       vis.linkNote === 'window'
@@ -1654,7 +1805,7 @@ function renderStageState() {
     }
   } else if (vis.type === 'video') {
     liveBadge.className = 'status-badge badge-live';
-    if (badgeIconWrap) badgeIconWrap.innerHTML = svgIcon('radio', 13);
+    setIconIfChanged(badgeIconWrap, 'radio', 13);
     liveBadgeText.textContent = 'וידאו בשידור · LIVE';
     liveTitle.textContent = vis.title;
     liveVideoControls.classList.remove('hidden');
@@ -1662,7 +1813,7 @@ function renderStageState() {
   }
 
   renderDockControls();
-  renderPreview();
+  if (preview) renderPreview();
   updateRowStatesOnly();
 }
 
@@ -1702,7 +1853,7 @@ async function deleteEntry(entry) {
   showToast('הפריט נמחק');
 }
 
-// --- Long-Press Drag Reorder Commit ---
+// --- Long-Press Drag Reorder Commit (Instant zero-snap-back UI + async IndexedDB persist!) ---
 async function applyUnifiedReorder(fromIndex, toIndex) {
   const fullList = buildUnifiedList(library, links);
   const fromEntry = currentVisibleEntries[fromIndex];
@@ -1714,7 +1865,10 @@ async function applyUnifiedReorder(fromIndex, toIndex) {
   if (fullFrom === -1 || fullTo === -1) return;
 
   library.order = reorderUnifiedKeys(fullList, fullFrom, fullTo);
-  await saveLibrary(library);
+
+  // Immediately re-render DOM BEFORE awaiting IndexedDB write so the dropped card NEVER snaps back!
+  lastListStructureSig = '';
+  const renderDone = renderUnifiedList(true);
 
   if (client?.connected && (fromEntry.type === 'link' || toEntry.type === 'link')) {
     const orderedLinkIds = library.order
@@ -1723,13 +1877,12 @@ async function applyUnifiedReorder(fromIndex, toIndex) {
     if (orderedLinkIds.length) sendLinksOp({ op: 'reorder', ids: orderedLinkIds });
   }
 
-  lastListStructureSig = '';
-  await renderUnifiedList(true);
+  await Promise.all([renderDone, saveLibrary(library)]);
   // Recalculate background pre-sync order so upcoming items match the new rundown order!
   schedulePresync();
 }
 
-// --- Fast State Patching on Existing Tiles (Zero DOM flicker!) ---
+// --- Fast State Patching on Existing Tiles (Zero DOM thrashing!) ---
 function isEntryFullySynced(type, id, assetId) {
   if (type === 'link') return true;
   if (type === 'deck') {
@@ -1748,44 +1901,50 @@ function updateRowStatesOnly() {
     const id = row.dataset.id;
     const assetId = row.dataset.assetId || '';
 
-    const isLive =
+    const isLive = Boolean(
       (type === 'deck' && liveVis?.type === 'deck' && liveVis.itemId === id) ||
       (type === 'image' && liveVis?.type === 'image' && liveVis.itemId === id) ||
       (type === 'video' && liveVis?.type === 'video' && liveVis.itemId === id) ||
-      (type === 'link' && (liveVis?.type === 'link' || liveVis?.type === 'video') && liveVis.itemId === id);
+      (type === 'link' && (liveVis?.type === 'link' || liveVis?.type === 'video') && liveVis.itemId === id)
+    );
 
-    const isPrev = preview && preview.type === type && preview.itemId === id;
+    const isPrev = Boolean(preview && preview.type === type && preview.itemId === id);
+    const nextState = isLive ? 'live' : isPrev ? 'prev' : 'idle';
 
-    row.classList.toggle('is-live', Boolean(isLive));
-    row.classList.toggle('is-preview', Boolean(isPrev));
+    if (row.dataset.rState !== nextState) {
+      row.dataset.rState = nextState;
+      row.classList.toggle('is-live', isLive);
+      row.classList.toggle('is-preview', isPrev);
 
-    const pill = row.querySelector('.state-pill');
-    if (pill) {
-      if (isLive) {
-        pill.className = 'state-pill pill-live';
-        pill.innerHTML = `${svgIcon('radio', 11)}<span>LIVE</span>`;
-      } else if (isPrev) {
-        pill.className = 'state-pill pill-preview';
-        pill.innerHTML = `${svgIcon('eye', 11)}<span>תצוגה</span>`;
-      } else {
-        pill.className = 'state-pill hidden';
-        pill.textContent = '';
+      const pill = row.querySelector('.state-pill');
+      if (pill) {
+        if (isLive) {
+          pill.className = 'state-pill pill-live';
+          pill.innerHTML = `${svgIcon('radio', 11)}<span>LIVE</span>`;
+        } else if (isPrev) {
+          pill.className = 'state-pill pill-preview';
+          pill.innerHTML = `${svgIcon('eye', 11)}<span>תצוגה</span>`;
+        } else {
+          pill.className = 'state-pill hidden';
+          pill.textContent = '';
+        }
+      }
+
+      const playBtn = row.querySelector('.row-play-btn');
+      if (playBtn) {
+        playBtn.classList.toggle('is-live-btn', isLive);
+        playBtn.innerHTML = isLive
+          ? `${svgIcon('radio', 13)}<span>בשידור</span>`
+          : `${svgIcon('play', 13)}<span>הפעל</span>`;
       }
     }
 
-    const syncPill = row.querySelector('.row-sync-pill');
-    if (syncPill && type !== 'link') {
-      const ready = isEntryFullySynced(type, id, assetId);
-      syncPill.classList.toggle('hidden', !ready);
-    }
-
-    const playBtn = row.querySelector('.row-play-btn');
-    if (playBtn) {
-      playBtn.classList.toggle('is-live-btn', Boolean(isLive));
-      if (isLive) {
-        playBtn.innerHTML = `${svgIcon('radio', 13)}<span>בשידור</span>`;
-      } else {
-        playBtn.innerHTML = `${svgIcon('play', 13)}<span>הפעל</span>`;
+    if (type !== 'link') {
+      const readyStr = isEntryFullySynced(type, id, assetId) ? '1' : '0';
+      if (row.dataset.rSync !== readyStr) {
+        row.dataset.rSync = readyStr;
+        const syncPill = row.querySelector('.row-sync-pill');
+        if (syncPill) syncPill.classList.toggle('hidden', readyStr !== '1');
       }
     }
   });
@@ -1816,9 +1975,9 @@ async function renderUnifiedList(force = false) {
     return;
   }
   lastListStructureSig = sig;
-  unifiedListEl.innerHTML = '';
 
   if (allEntries.length === 0) {
+    unifiedListEl.innerHTML = '';
     const empty = document.createElement('div');
     empty.className = 'empty-state';
     empty.innerHTML = `
@@ -1830,6 +1989,7 @@ async function renderUnifiedList(force = false) {
     return;
   }
 
+  // Resolve thumbnails BEFORE touching the live DOM -> ZERO blank-list flash!
   const thumbUrls = await Promise.all(
     allEntries.map((entry) => {
       if (entry.type === 'deck') {
@@ -1842,6 +2002,9 @@ async function renderUnifiedList(force = false) {
       return Promise.resolve(null);
     })
   );
+
+  // Abort stale render if another list mutation happened while thumbnails resolved
+  if (lastListStructureSig !== sig) return;
 
   const frag = document.createDocumentFragment();
 
@@ -1974,7 +2137,7 @@ async function renderUnifiedList(force = false) {
       closeAnyOpenSwipe();
       const liveVis = stageState?.visual;
       const slideIdx = entry.type === 'deck' && liveVis?.itemId === entry.id ? liveVis.slideIndex || 0 : 0;
-      playEntryLive(entry, slideIdx);
+      playEntryLive(entry, slideIdx, playBtn);
     });
     btnGroup.appendChild(playBtn);
 
@@ -2005,7 +2168,7 @@ async function renderUnifiedList(force = false) {
     frag.appendChild(wrapper);
   });
 
-  unifiedListEl.appendChild(frag);
+  unifiedListEl.replaceChildren(frag);
   updateRowStatesOnly();
 }
 

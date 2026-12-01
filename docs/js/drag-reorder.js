@@ -7,8 +7,8 @@
  * - Smooth edge auto-scrolling when dragging near the top or bottom of the list viewport.
  */
 
-export const LONG_PRESS_MS = 380;
-export const HOLD_PREVIEW_MS = 160;
+export const LONG_PRESS_MS = 260;
+export const HOLD_PREVIEW_MS = 100;
 export const MOVE_CANCEL_PX = 8;
 
 /**
@@ -59,12 +59,16 @@ export function attachLongPressDrag(listContainer, itemEl, index, { scrollContai
 
   const scroller = scrollContainer || listContainer.closest?.('.main-content') || null;
 
-  function measureRows() {
-    rows = Array.from(listContainer.querySelectorAll('.swipe-item'));
+  function refreshRowRects() {
     rowRects = rows.map((r) => {
       const rect = r.getBoundingClientRect();
       return { top: rect.top, height: rect.height };
     });
+  }
+
+  function measureRows() {
+    rows = Array.from(listContainer.querySelectorAll('.swipe-item'));
+    refreshRowRects();
   }
 
   function cancelHold() {
@@ -119,7 +123,7 @@ export function attachLongPressDrag(listContainer, itemEl, index, { scrollContai
       const prev = scroller.scrollTop;
       scroller.scrollTop = prev + delta;
       if (scroller.scrollTop !== prev) {
-        measureRows();
+        refreshRowRects();
         updateDragAtY(lastClientY);
       }
     }
@@ -184,7 +188,7 @@ export function attachLongPressDrag(listContainer, itemEl, index, { scrollContai
     rows.forEach((r, i) => {
       if (i === index) return;
       const dy = computeSiblingShift(i, index, toIdx, shiftAmount);
-      r.style.transition = 'transform 210ms cubic-bezier(0.22, 1, 0.36, 1)';
+      r.style.transition = 'transform 140ms cubic-bezier(0.2, 0.9, 0.3, 1)';
       r.style.transform = dy === 0 ? '' : `translate3d(0, ${dy}px, 0)`;
     });
   }

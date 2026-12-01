@@ -221,16 +221,23 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-// --- Image Decode Helper ---
+// --- Image Decode Helper (Cached so already-decoded images swap in 0ms!) ---
+const decodedImageUrls = new Set();
+
 function decodeImageUrl(url) {
+  if (!url || decodedImageUrls.has(url)) return Promise.resolve();
   return new Promise((resolve) => {
     const img = new Image();
     img.decoding = 'async';
+    const done = () => {
+      decodedImageUrls.add(url);
+      resolve();
+    };
     img.onload = () => {
       if (typeof img.decode === 'function') {
-        img.decode().catch(() => {}).finally(() => resolve());
+        img.decode().catch(() => {}).finally(done);
       } else {
-        resolve();
+        done();
       }
     };
     img.onerror = () => resolve();
@@ -1183,8 +1190,8 @@ async function handleCommand(msg, conn) {
         volume: 1,
       };
       if (msg.visualType === 'image' || msg.visualType === 'deck') {
+        broadcastState(); // Immediately confirm to remote (0ms wait for decode!)
         await showVisualAsset(msg.assetId);
-        broadcastState();
       } else if (msg.visualType === 'video') {
         await startVideoAsset(msg.assetId);
       }

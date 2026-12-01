@@ -173,9 +173,10 @@ export class MiniMqttClient {
 
       this.ws.onmessage = (ev) => {
         const chunk = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : new Uint8Array(0);
-        this._rxBuf = concatBytes(this._rxBuf, chunk);
-        const { packets, remaining } = parsePackets(this._rxBuf);
-        this._rxBuf = remaining;
+        if (chunk.length === 0) return;
+        const buf = this._rxBuf.length === 0 ? chunk : concatBytes(this._rxBuf, chunk);
+        const { packets, remaining } = parsePackets(buf);
+        this._rxBuf = remaining.length > 0 ? remaining.slice() : new Uint8Array(0);
 
         for (const pkt of packets) {
           if (pkt.type === 'connack') {
@@ -200,11 +201,16 @@ export class MiniMqttClient {
             this.onOpen?.();
             done(true);
           } else if (pkt.type === 'publish') {
-            try {
-              const text = textDecoder.decode(pkt.payload);
-              this.onMessage?.(pkt.topic, text, pkt.payload);
-            } catch {
-              // ignore malformed UTF-8
+            // Fast binary path: skip UTF-8 decoding when payload starts with binary frame magic 0x01
+            if (pkt.payload.length > 0 && pkt.payload[0] === 0x01) {
+              this.onMessage?.(pkt.topic, null, pkt.payload);
+            } else {
+              try {
+                const text = textDecoder.decode(pkt.payload);
+                this.onMessage?.(pkt.topic, text, pkt.payload);
+              } catch {
+                // ignore malformed UTF-8
+              }
             }
           }
         }
@@ -229,6 +235,17 @@ export class MiniMqttClient {
     const str = typeof objOrString === 'string' ? objOrString : JSON.stringify(objOrString);
     try {
       this.ws.send(buildPublishPacket(topic, str));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  publishBinary(topic, bytes) {
+    if (!this.connected || !this.ws || this.ws.readyState !== 1) return false;
+    try {
+      const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      this.ws.send(buildPublishPacket(topic, u8));
       return true;
     } catch {
       return false;

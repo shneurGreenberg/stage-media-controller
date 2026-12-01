@@ -73,7 +73,7 @@ export function attachSwipeDelete(
 
   function applyOffset(px, animate = false) {
     currentOffset = px;
-    surface.style.transition = animate ? 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)' : 'none';
+    surface.style.transition = animate ? 'transform 165ms cubic-bezier(0.2, 0.9, 0.3, 1)' : 'none';
     surface.style.transform = px === 0 ? '' : `translate3d(${px}px, 0, 0)`;
     wrapper.classList.toggle('swipe-open', isOpen);
     wrapper.classList.toggle('swipe-dragging', dragging && axis === 'horizontal');

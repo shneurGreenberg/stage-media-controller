@@ -9,6 +9,8 @@ import {
   splitBufferIntoChunks,
   arrayBufferToBase64,
   base64ToUint8Array,
+  packBinaryChunkFrame,
+  unpackBinaryChunkFrame,
   StageHost,
 } from '../docs/js/p2p.js';
 
@@ -91,6 +93,25 @@ test('StageHost reassembles both binary and base64 WSS-MQTT chunked transfers an
     await host._handleMessage({ type: 'asset:cancel', assetId: 'bg_abort' }, fakeConn);
     assert.equal(host.incomingTransfers.has('bg_abort'), false);
     assert.ok(BG_WSS_CHUNK_SIZE < WSS_CHUNK_SIZE);
+
+    // Test fast raw-binary MQTT chunk framing (zero Base64 bloat!)
+    const binPayload = new TextEncoder().encode('שידור בינארי מהיר ללא Base64! '.repeat(30));
+    const binSplit = splitBufferIntoChunks(binPayload.buffer, 128);
+    await host._onMqttPayload(
+      JSON.stringify({ type: 'asset:start', _cid: 'rem1', assetId: 'bin_slide', mimeType: 'text/plain', totalChunks: binSplit.totalChunks, totalBytes: binSplit.totalBytes }),
+      null
+    );
+    for (let i = 0; i < binSplit.chunks.length; i++) {
+      const frame = packBinaryChunkFrame({ type: 'asset:chunk', _cid: 'rem1', assetId: 'bin_slide', index: i }, binSplit.chunks[i]);
+      const unpacked = unpackBinaryChunkFrame(frame);
+      assert.equal(unpacked.assetId, 'bin_slide');
+      assert.equal(unpacked.index, i);
+      await host._onMqttPayload(null, frame);
+    }
+    await host._onMqttPayload(JSON.stringify({ type: 'asset:end', _cid: 'rem1', assetId: 'bin_slide' }), null);
+    assert.equal(received.length, 2);
+    assert.equal(received[1].assetId, 'bin_slide');
+    assert.equal(received[1].text, new TextDecoder().decode(binPayload));
 
     host.destroy();
   } finally {
