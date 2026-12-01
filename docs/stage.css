@@ -50,7 +50,7 @@ body.cursor-hidden * {
   height: 100%;
   object-fit: cover;
   opacity: 0;
-  transition: opacity 650ms cubic-bezier(0.4, 0, 0.2, 1);
+  transition: opacity 280ms cubic-bezier(0.4, 0, 0.2, 1);
   will-change: opacity;
 }
 
@@ -104,7 +104,8 @@ body.cursor-hidden * {
   pointer-events: none;
   background: #000000;
   opacity: 0;
-  transition: opacity 480ms cubic-bezier(0.4, 0, 0.2, 1);
+  visibility: hidden;
+  transition: opacity 320ms cubic-bezier(0.4, 0, 0.2, 1), visibility 0s linear 320ms;
   will-change: opacity;
   display: flex;
   align-items: center;
@@ -113,6 +114,8 @@ body.cursor-hidden * {
 
 .video-layer.visible {
   opacity: 1;
+  visibility: visible;
+  transition: opacity 320ms cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .stage-video {
@@ -120,6 +123,18 @@ body.cursor-hidden * {
   height: 100%;
   object-fit: contain;
   background: #000;
+}
+
+/* Audio-Only Hidden YouTube Background Music Frame (2x2 offscreen so Chromium allows playback) */
+.bg-yt-frame {
+  position: fixed;
+  width: 2px;
+  height: 2px;
+  left: -9999px;
+  top: -9999px;
+  opacity: 0.001;
+  pointer-events: none;
+  border: 0;
 }
 
 /* Subtle Clean QR Pairing Overlay */

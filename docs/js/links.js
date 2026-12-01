@@ -219,8 +219,16 @@ export function classifyUrl(url) {
   return { kind: 'page' };
 }
 
-export function youtubeEmbedUrl(info, { muted = false } = {}) {
+export function youtubeEmbedUrl(info, { muted = false, origin = '' } = {}) {
   const p = new URLSearchParams({ autoplay: '1', rel: '0', playsinline: '1', enablejsapi: '1', modestbranding: '1' });
+  const resolvedOrigin =
+    origin ||
+    (typeof globalThis !== 'undefined' &&
+    globalThis.location &&
+    /^https?:$/i.test(globalThis.location.protocol)
+      ? globalThis.location.origin
+      : '');
+  if (resolvedOrigin) p.set('origin', resolvedOrigin);
   if (muted) p.set('mute', '1');
   if (info.start) p.set('start', String(info.start));
   if (info.videoId) return `https://www.youtube.com/embed/${encodeURIComponent(info.videoId)}?${p}`;

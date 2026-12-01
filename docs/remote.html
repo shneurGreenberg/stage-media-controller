@@ -9,7 +9,7 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Sticky Top Command Dock: Header + Master Background / Live + Background Music (Always pinned while scrolling!) -->
+    <!-- Permanently Pinned Top Command Dock (Header + Master Background / Live + Background Music) -->
     <header class="sticky-dock">
       <!-- Row 1: Compact Connection & Utility Bar -->
       <div class="dock-topbar">
@@ -21,13 +21,13 @@
           <span id="sessionBadge" class="session-badge">------</span>
         </div>
         <div class="topbar-actions">
-          <button id="bgQuickBtn" class="icon-pill-btn" type="button" title="החלפת רקע ראשי">
-            <span class="btn-ic" data-icon="background" data-size="15"></span>
-            <span>רקע</span>
+          <button id="bgQuickBtn" class="icon-pill-btn" type="button" title="ניהול רקע ראשי ומוזיקת רקע">
+            <span class="btn-ic" data-icon="background" data-size="14"></span>
+            <span>רקע ושמע</span>
           </button>
           <button id="qrToggleBtn" class="icon-pill-btn" type="button" title="הצג או הסתר QR על המסך הראשי">
             <span class="qr-pill-dot" aria-hidden="true"></span>
-            <span class="btn-ic" data-icon="qr" data-size="15"></span>
+            <span class="btn-ic" data-icon="qr" data-size="14"></span>
             <span id="qrToggleLabel">QR</span>
           </button>
           <button id="settingsBtn" class="icon-pill-btn icon-only-btn" type="button" title="הגדרות ואיפוס" aria-label="הגדרות ואיפוס">
@@ -36,7 +36,7 @@
         </div>
       </div>
 
-      <!-- Subtle connection/unlock notice when needed -->
+      <!-- Subtle connection / audio unlock / transfer progress notices -->
       <div id="connNotice" class="dock-notice hidden" role="status"></div>
       <div id="stageUnlockWarn" class="dock-notice notice-warn hidden" role="alert">
         <span class="btn-ic" data-icon="volume" data-size="15"></span>
@@ -57,10 +57,16 @@
             </span>
             <span id="liveTitle" class="live-title">המסך מציג את הרקע הראשי</span>
           </div>
-          <button id="clearToBgBtn" class="btn btn-clear" type="button" disabled>
-            <span class="btn-ic" data-icon="stop" data-size="13"></span>
-            <span>חזור לרקע</span>
-          </button>
+          <div class="live-header-btns">
+            <button id="quickAddBgBtn" class="btn btn-dock-add" type="button" title="הוספת או החלפת תמונת רקע">
+              <span class="btn-ic" data-icon="plus" data-size="14"></span>
+              <span id="quickAddBgLabel">הוסף רקע</span>
+            </button>
+            <button id="clearToBgBtn" class="btn btn-clear hidden" type="button">
+              <span class="btn-ic" data-icon="stop" data-size="13"></span>
+              <span>חזור לרקע</span>
+            </button>
+          </div>
         </div>
 
         <!-- Pro Presenter Controls (Live Presentation Deck) -->
@@ -110,7 +116,7 @@
           </button>
         </div>
 
-        <!-- Unified Live Video + YouTube Controls (Works for BOTH local/MP4 videos AND YouTube links!) -->
+        <!-- Unified Live Video + YouTube Controls -->
         <div id="liveVideoControls" class="live-subpanel hidden">
           <div class="video-scrub-row">
             <span id="videoTimeCurrent" class="timecode">00:00</span>
@@ -137,35 +143,59 @@
         </div>
       </section>
 
-      <!-- Row 3: Integrated Sticky Background Music Strip (Right inside top dock!) -->
-      <section class="music-strip" aria-label="מוזיקת רקע">
-        <div class="music-top-row">
+      <!-- Row 3: Integrated Sticky Background Music Strip (Audio-Only File OR YouTube!) -->
+      <section id="musicStrip" class="music-strip" aria-label="מוזיקת רקע">
+        <!-- Empty state when no background music has been added yet -->
+        <div id="musicEmptyState" class="music-empty-row">
           <div class="music-info">
-            <span id="musicEq" class="eq-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="music-empty-ic" data-icon="music" data-size="16"></span>
             <div class="music-text">
-              <div id="audioTrackTitle" class="music-title">מוזיקת רקע</div>
-              <div id="audioTrackMeta" class="music-meta">הוסיפו שמע והקישו ▶ לניגון ברקע</div>
+              <div class="music-title">מוזיקת רקע</div>
+              <div class="music-meta">קובץ שמע או קישור YouTube (שמע בלבד)</div>
             </div>
           </div>
-          <div class="music-actions">
-            <button id="audioPlayPauseBtn" class="m-btn m-btn-primary" type="button" disabled title="נגן / השהה" aria-label="נגן או השהה מוזיקת רקע">
-              <span id="audioPlayIcon" class="btn-ic" data-icon="play" data-size="14"></span>
-            </button>
-            <button id="audioFadeBtn" class="m-btn m-btn-text" type="button" disabled title="דעיכה הדרגתית (3 שניות)">
-              <span>דעיכה</span>
-            </button>
-            <button id="audioLoopBtn" class="m-btn" type="button" title="נגינה בלופ" aria-label="נגינה בלופ">
-              <span class="btn-ic" data-icon="loop" data-size="14"></span>
-            </button>
-            <button id="audioStopBtn" class="m-btn" type="button" disabled title="עצור" aria-label="עצור מוזיקת רקע">
-              <span class="btn-ic" data-icon="stop" data-size="13"></span>
-            </button>
-          </div>
+          <button id="quickAddAudioBtn" class="btn btn-dock-add" type="button">
+            <span class="btn-ic" data-icon="plus" data-size="14"></span>
+            <span>הוסף מוזיקת רקע</span>
+          </button>
         </div>
-        <div id="audioVolRow" class="mini-vol-row">
-          <span class="vol-ic" data-icon="music" data-size="13"></span>
-          <input id="audioVolumeSlider" class="range-slider" type="range" min="0" max="1" step="0.02" value="0.75" aria-label="עוצמת מוזיקת רקע" />
-          <span id="audioVolumePct" class="vol-pct">75%</span>
+
+        <!-- Active player state when background music exists -->
+        <div id="musicPlayerState" class="music-player-wrap hidden">
+          <div class="music-top-row">
+            <div class="music-info">
+              <span id="musicEq" class="eq-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+              <div class="music-text">
+                <div class="music-title-line">
+                  <span id="audioTrackTitle" class="music-title">מוזיקת רקע</span>
+                  <span id="audioSourceTag" class="music-source-tag hidden">YT שמע</span>
+                </div>
+                <div id="audioTrackMeta" class="music-meta">מוכן לנגינה ברקע</div>
+              </div>
+            </div>
+            <div class="music-actions">
+              <button id="audioPlayPauseBtn" class="m-btn m-btn-primary" type="button" title="נגן / השהה" aria-label="נגן או השהה מוזיקת רקע">
+                <span id="audioPlayIcon" class="btn-ic" data-icon="play" data-size="14"></span>
+              </button>
+              <button id="audioFadeBtn" class="m-btn m-btn-text" type="button" disabled title="דעיכה הדרגתית (3 שניות)">
+                <span>דעיכה</span>
+              </button>
+              <button id="audioLoopBtn" class="m-btn" type="button" title="נגינה בלופ" aria-label="נגינה בלופ">
+                <span class="btn-ic" data-icon="loop" data-size="14"></span>
+              </button>
+              <button id="audioStopBtn" class="m-btn" type="button" disabled title="עצור" aria-label="עצור מוזיקת רקע">
+                <span class="btn-ic" data-icon="stop" data-size="13"></span>
+              </button>
+              <button id="quickChangeAudioBtn" class="m-btn" type="button" title="החלף או הוסף מוזיקת רקע" aria-label="החלף מוזיקת רקע">
+                <span class="btn-ic" data-icon="plus" data-size="14"></span>
+              </button>
+            </div>
+          </div>
+          <div id="audioVolRow" class="mini-vol-row">
+            <span class="vol-ic" data-icon="music" data-size="13"></span>
+            <input id="audioVolumeSlider" class="range-slider" type="range" min="0" max="1" step="0.02" value="0.75" aria-label="עוצמת מוזיקת רקע" />
+            <span id="audioVolumePct" class="vol-pct">75%</span>
+          </div>
         </div>
       </section>
     </header>
@@ -191,9 +221,9 @@
       </div>
     </section>
 
-    <!-- Main Scrollable Content -->
+    <!-- Independently Scrollable Rundown Area (Top dock stays 100% pinned above!) -->
     <main id="controllerMain" class="main-content">
-      <!-- Local PREVIEW Panel (Private on Phone — Stage does NOT change until "הצג על המסך") -->
+      <!-- Local PREVIEW Panel (Phone-only preview for decks/slides) -->
       <section id="previewPanel" class="preview-panel hidden" aria-label="תצוגה מקדימה מקומית">
         <div class="preview-header">
           <div class="preview-title-wrap">
@@ -251,7 +281,7 @@
         </div>
       </section>
 
-      <!-- Clean Primary Add Button (No search bar, no reorder button, no top category tabs!) -->
+      <!-- Clean Primary Add Button for Rundown Content -->
       <div class="add-hero-bar">
         <button id="openAddSheetBtn" class="btn btn-primary btn-add-hero" type="button">
           <span class="btn-ic" data-icon="plus" data-size="19"></span>
@@ -259,10 +289,11 @@
         </button>
       </div>
 
-      <!-- Unified All-In-One List -->
+      <!-- Unified Rundown List (Presentations, Images, Videos, Links — NO backgrounds or BGM here!) -->
       <section class="list-section" aria-label="רשימת השידור">
         <div class="list-meta-bar">
           <span id="listTotalCount" class="list-count-text">0 פריטים</span>
+          <span id="presyncBadge" class="presync-badge hidden" aria-live="polite"></span>
           <span class="list-gesture-hint">לחיצה ארוכה לסידור · החלקה שמאלה לשם/מחיקה</span>
         </div>
         <div id="unifiedList" class="unified-list" aria-live="polite"></div>
@@ -270,7 +301,7 @@
     </main>
   </div>
 
-  <!-- Bottom Sheet (Upload Categories ONLY here + Add Link + Rename + Backgrounds + Reset All) -->
+  <!-- Bottom Sheet (Upload Rundown Content / Add Link / Rename / Background & BGM Manager / Settings & Reset All) -->
   <div id="addSheetBackdrop" class="sheet-backdrop hidden" aria-hidden="true">
     <div id="addSheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="addSheetTitle">
       <div class="sheet-handle" aria-hidden="true"></div>
@@ -281,7 +312,7 @@
         </button>
       </div>
 
-      <!-- 1. Category Picker View (Appears ONLY when uploading!) -->
+      <!-- 1. Rundown Content Picker View (Only stage show items!) -->
       <div id="addPickerView" class="add-grid">
         <button class="add-tile" data-upload-kind="decks" type="button">
           <span class="add-tile-ic" data-icon="slides" data-size="22"></span>
@@ -298,20 +329,10 @@
           <span class="add-tile-title">סרטון וידאו</span>
           <span class="add-tile-sub">MP4, WebM, MOV (עם קול)</span>
         </button>
-        <button class="add-tile" data-upload-kind="audios" type="button">
-          <span class="add-tile-ic" data-icon="music" data-size="22"></span>
-          <span class="add-tile-title">מוזיקת רקע</span>
-          <span class="add-tile-sub">MP3, WAV, M4A, OGG</span>
-        </button>
         <button class="add-tile" data-upload-kind="link" type="button">
           <span class="add-tile-ic" data-icon="link" data-size="22"></span>
           <span class="add-tile-title">קישור / YouTube</span>
           <span class="add-tile-sub">יוטיוב, Google Slides, אתר</span>
-        </button>
-        <button class="add-tile" data-upload-kind="backgrounds" type="button">
-          <span class="add-tile-ic" data-icon="background" data-size="22"></span>
-          <span class="add-tile-title">רקע ראשי</span>
-          <span class="add-tile-sub">תמונת הרקע כשאין שידור</span>
         </button>
       </div>
 
@@ -345,10 +366,10 @@
         </div>
       </form>
 
-      <!-- 3. Rename Display Name Form View (Works for EVERY item type!) -->
+      <!-- 3. Rename Display Name Form View -->
       <form id="renameFormView" class="sheet-form hidden" autocomplete="off">
         <div class="field-group">
-          <label class="field-label" for="renameInput">שם תצוגה ברשימה</label>
+          <label class="field-label" for="renameInput">שם תצוגה</label>
           <input id="renameInput" class="field-input" type="text" dir="auto" maxlength="160" required />
         </div>
         <div class="sheet-form-actions">
@@ -357,16 +378,71 @@
         </div>
       </form>
 
-      <!-- 4. Quick Background Picker View -->
-      <div id="bgPickerView" class="bg-picker-view hidden">
-        <div class="bg-picker-actions">
-          <button id="bgUploadNewBtn" class="btn btn-primary btn-flex" type="button">
-            <span class="btn-ic" data-icon="plus" data-size="16"></span>
-            <span>העלה תמונת רקע</span>
+      <!-- 4. Unified Master Background & Background Music Manager View -->
+      <div id="bgAudioManagerView" class="bg-audio-manager hidden">
+        <div class="sheet-seg-tabs" role="tablist" aria-label="רקע ראשי או מוזיקת רקע">
+          <button id="tabBgBtn" class="sheet-seg-btn is-active" type="button" role="tab" aria-selected="true">
+            <span class="btn-ic" data-icon="background" data-size="15"></span>
+            <span>תמונת רקע</span>
           </button>
-          <button id="bgRestoreDefaultBtn" class="btn btn-ghost" type="button">רקע ברירת מחדל</button>
+          <button id="tabAudioBtn" class="sheet-seg-btn" type="button" role="tab" aria-selected="false">
+            <span class="btn-ic" data-icon="music" data-size="15"></span>
+            <span>מוזיקת רקע</span>
+          </button>
         </div>
-        <div id="bgPickerList" class="bg-picker-grid"></div>
+
+        <!-- Tab A: Master Background Picker -->
+        <div id="bgPickerView" class="bg-picker-view">
+          <div class="bg-picker-actions">
+            <button id="bgUploadNewBtn" class="btn btn-primary btn-flex" type="button">
+              <span class="btn-ic" data-icon="plus" data-size="16"></span>
+              <span>העלה תמונת רקע</span>
+            </button>
+            <button id="bgRestoreDefaultBtn" class="btn btn-ghost" type="button">ברירת מחדל</button>
+          </div>
+          <div id="bgPickerList" class="bg-picker-grid"></div>
+        </div>
+
+        <!-- Tab B: Background Music Picker (Local Audio File OR Audio-Only YouTube Link!) -->
+        <div id="audioPickerView" class="audio-picker-view hidden">
+          <div class="bg-picker-actions">
+            <button id="audioUploadNewBtn" class="btn btn-primary btn-flex" type="button">
+              <span class="btn-ic" data-icon="music" data-size="16"></span>
+              <span>העלה קובץ שמע</span>
+            </button>
+            <button id="audioAddYtToggleBtn" class="btn btn-ghost" type="button">
+              <span class="btn-ic" data-icon="link" data-size="15"></span>
+              <span>שמע מ-YouTube</span>
+            </button>
+          </div>
+
+          <form id="ytAudioForm" class="yt-audio-form hidden" autocomplete="off">
+            <div class="field-group">
+              <label class="field-label" for="ytAudioUrlInput">קישור YouTube למוזיקת רקע (ישמיע שמע בלבד)</label>
+              <input
+                id="ytAudioUrlInput"
+                class="field-input"
+                type="text"
+                inputmode="url"
+                dir="ltr"
+                placeholder="https://www.youtube.com/watch?v=..."
+                autocapitalize="off"
+                spellcheck="false"
+                required
+              />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="ytAudioTitleInput">שם הרצועה (לא חובה)</label>
+              <input id="ytAudioTitleInput" class="field-input" type="text" dir="auto" placeholder="לדוגמה: ניגון רקע רגוע" />
+            </div>
+            <div class="sheet-form-actions">
+              <button id="ytAudioCancelBtn" class="btn btn-ghost btn-sm" type="button">ביטול</button>
+              <button class="btn btn-primary btn-sm btn-flex" type="submit">שמור כמוזיקת רקע</button>
+            </div>
+          </form>
+
+          <div id="audioPickerList" class="audio-picker-list"></div>
+        </div>
       </div>
 
       <!-- 5. Settings & Reset All View -->

@@ -9,7 +9,7 @@ import {
   clearAllData,
   createEmptyLibrary,
 } from './db.js';
-import { convertPresentationFile, createThumbnailBlob } from './client-converter.js';
+import { convertPresentationFile, createThumbnailBlob, optimizeImageForStage } from './client-converter.js';
 import { RemoteClient } from './p2p.js';
 import { loadLinksCache, saveLinksCache, hostOf, normalizeUrl, classifyUrl } from './links.js';
 import { attachThumb } from './link-thumbs.js';
@@ -21,6 +21,7 @@ import {
   prependToOrder,
   removeFromOrder,
 } from './library-model.js';
+import { buildPresyncQueue } from './presync-queue.js';
 import { attachSwipeDelete, closeAnyOpenSwipe } from './swipe-delete.js';
 import { attachLongPressDrag } from './drag-reorder.js';
 import { svgIcon } from './icons.js';
@@ -53,11 +54,13 @@ const transferBanner = document.getElementById('transferBanner');
 const transferProgressFill = document.getElementById('transferProgressFill');
 const transferProgressText = document.getElementById('transferProgressText');
 
-// Live program & Presenter Controls DOM (Inside Sticky Top Dock)
+// Live Program & Master Background Controls (Inside Pinned Top Dock)
 const liveCard = document.getElementById('liveCard');
 const liveBadge = document.getElementById('liveBadge');
 const liveBadgeText = document.getElementById('liveBadgeText');
 const liveTitle = document.getElementById('liveTitle');
+const quickAddBgBtn = document.getElementById('quickAddBgBtn');
+const quickAddBgLabel = document.getElementById('quickAddBgLabel');
 const clearToBgBtn = document.getElementById('clearToBgBtn');
 const liveDeckControls = document.getElementById('liveDeckControls');
 const liveSlideCounter = document.getElementById('liveSlideCounter');
@@ -85,10 +88,15 @@ const liveVideoVolRow = document.getElementById('liveVideoVolRow');
 const ytVolumeSlider = document.getElementById('ytVolumeSlider');
 const ytVolumePct = document.getElementById('ytVolumePct');
 
-// Integrated Sticky Background Music Strip DOM
-const musicStrip = document.querySelector('.music-strip');
+// Integrated Pinned Background Music Strip DOM
+const musicStrip = document.getElementById('musicStrip');
+const musicEmptyState = document.getElementById('musicEmptyState');
+const musicPlayerState = document.getElementById('musicPlayerState');
+const quickAddAudioBtn = document.getElementById('quickAddAudioBtn');
+const quickChangeAudioBtn = document.getElementById('quickChangeAudioBtn');
 const musicEq = document.getElementById('musicEq');
 const audioTrackTitle = document.getElementById('audioTrackTitle');
+const audioSourceTag = document.getElementById('audioSourceTag');
 const audioTrackMeta = document.getElementById('audioTrackMeta');
 const audioPlayPauseBtn = document.getElementById('audioPlayPauseBtn');
 const audioPlayIcon = document.getElementById('audioPlayIcon');
@@ -120,6 +128,7 @@ const goLiveLabel = document.getElementById('goLiveLabel');
 // Unified List DOM
 const openAddSheetBtn = document.getElementById('openAddSheetBtn');
 const listTotalCount = document.getElementById('listTotalCount');
+const presyncBadge = document.getElementById('presyncBadge');
 const unifiedListEl = document.getElementById('unifiedList');
 
 // Bottom Sheet Views
@@ -135,10 +144,24 @@ const linkFormBackBtn = document.getElementById('linkFormBackBtn');
 const renameFormView = document.getElementById('renameFormView');
 const renameInput = document.getElementById('renameInput');
 const renameCancelBtn = document.getElementById('renameCancelBtn');
+
+// Unified Background & Background Music Manager Sheet Views
+const bgAudioManagerView = document.getElementById('bgAudioManagerView');
+const tabBgBtn = document.getElementById('tabBgBtn');
+const tabAudioBtn = document.getElementById('tabAudioBtn');
 const bgPickerView = document.getElementById('bgPickerView');
 const bgUploadNewBtn = document.getElementById('bgUploadNewBtn');
 const bgRestoreDefaultBtn = document.getElementById('bgRestoreDefaultBtn');
 const bgPickerList = document.getElementById('bgPickerList');
+const audioPickerView = document.getElementById('audioPickerView');
+const audioUploadNewBtn = document.getElementById('audioUploadNewBtn');
+const audioAddYtToggleBtn = document.getElementById('audioAddYtToggleBtn');
+const ytAudioForm = document.getElementById('ytAudioForm');
+const ytAudioUrlInput = document.getElementById('ytAudioUrlInput');
+const ytAudioTitleInput = document.getElementById('ytAudioTitleInput');
+const ytAudioCancelBtn = document.getElementById('ytAudioCancelBtn');
+const audioPickerList = document.getElementById('audioPickerList');
+
 const settingsView = document.getElementById('settingsView');
 const resetAllBtn = document.getElementById('resetAllBtn');
 const resetAllConfirm = document.getElementById('resetAllConfirm');
@@ -155,9 +178,15 @@ let client = null;
 let library = createEmptyLibrary();
 let stageState = null;
 let links = loadLinksCache();
-let bgSyncPending = false;
+let initialSyncPending = false;
 let linksOpTimer = null;
 const stageCachedAssets = new Set();
+
+// Background pre-sync state
+let presyncRunning = false;
+let presyncRerunRequested = false;
+let presyncGeneration = 0;
+let urgentTransfersCount = 0;
 
 let preview = null;
 let renderedPreviewDeckId = null;
@@ -204,33 +233,55 @@ function isLiveYoutube() {
   return stageState?.visual?.type === 'link' && stageState?.visual?.linkKind === 'youtube' && !stageState?.visual?.linkNote;
 }
 
-// --- Asset Transfer & Adjacent Slide Preloading ---
-async function ensureAssetOnStage(assetId, label = 'קובץ', showProgress = true) {
+function getActiveAudioItem() {
+  if (!library.audios?.length) return null;
+  return library.audios.find((a) => a.id === library.activeAudioId) || library.audios[0];
+}
+
+// --- Asset Transfer (Urgent Live + Preemptible Background Pre-Sync) ---
+async function ensureAssetOnStage(assetId, label = 'קובץ', showProgress = true, { urgent = true, optimizeIfHeavyImage = false } = {}) {
   if (!client || !client.connected) {
-    showToast('מסך הבמה לא מחובר כרגע');
+    if (showProgress) showToast('מסך הבמה לא מחובר כרגע');
     return false;
   }
   if (!assetId || stageCachedAssets.has(assetId)) return true;
 
-  const blob = await getBlob(assetId);
+  let blob = await getBlob(assetId);
   if (!blob) {
-    showToast('הקובץ לא נמצא בזיכרון המכשיר');
+    if (showProgress) showToast('הקובץ לא נמצא בזיכרון המכשיר');
     return false;
+  }
+
+  // Auto-optimize previously stored oversized background/image blobs on the fly so switching is fast!
+  if (optimizeIfHeavyImage && blob.type?.startsWith('image/') && blob.size > 450 * 1024) {
+    const slim = await optimizeImageForStage(blob);
+    if (slim && slim !== blob && slim.size < blob.size) {
+      blob = slim;
+      await putBlob(assetId, slim).catch(() => {});
+    }
   }
 
   const isLarge = blob.size > 160 * 1024;
   if (showProgress && isLarge) setProgress(true, 6, `מעביר ${label} למסך...`);
+  if (urgent) urgentTransfersCount += 1;
 
   try {
-    await client.sendAsset(assetId, blob, (pct) => {
-      if (showProgress && isLarge) setProgress(true, pct, `מעביר ${label} למסך (${pct}%)...`);
-    });
+    await client.sendAsset(
+      assetId,
+      blob,
+      (pct) => {
+        if (showProgress && isLarge) setProgress(true, pct, `מעביר ${label} למסך (${pct}%)...`);
+      },
+      urgent ? {} : { shouldPause: () => urgentTransfersCount > 0 }
+    );
     stageCachedAssets.add(assetId);
+    updateRowStatesOnly();
     return true;
   } catch (err) {
-    showToast(err.message || 'שגיאה בהעברת הקובץ למסך');
+    if (showProgress) showToast(err.message || 'שגיאה בהעברת הקובץ למסך');
     return false;
   } finally {
+    if (urgent) urgentTransfersCount = Math.max(0, urgentTransfersCount - 1);
     if (showProgress && isLarge) setProgress(false);
   }
 }
@@ -243,10 +294,118 @@ function pretransferAdjacentSlides(deck, slideIndex) {
       if (idx < 0 || idx >= deck.slides.length) continue;
       const assetId = deck.slides[idx].assetId;
       if (!stageCachedAssets.has(assetId)) {
-        await ensureAssetOnStage(assetId, 'שקף', false);
+        await ensureAssetOnStage(assetId, 'שקף', false, { urgent: false });
       }
     }
   })();
+}
+
+// --- Automatic Ordered Background Pre-Sync (1. Local BGM -> 2. Backgrounds -> 3. List Order) ---
+function setPresyncStatus(text, isDone = false) {
+  if (!text) {
+    presyncBadge.classList.add('hidden');
+    return;
+  }
+  presyncBadge.classList.remove('hidden');
+  presyncBadge.classList.toggle('is-done', isDone);
+  presyncBadge.innerHTML = `${svgIcon(isDone ? 'check' : 'cloudCheck', 12)}<span>${text}</span>`;
+}
+
+function schedulePresync() {
+  if (!client?.connected) return;
+  if (presyncRunning) {
+    presyncRerunRequested = true;
+    return;
+  }
+  runPresyncLoop();
+}
+
+async function preloadActiveBgmOnStageIfIdle() {
+  if (!client?.connected) return;
+  const activeAud = getActiveAudioItem();
+  if (!activeAud) return;
+  const stageHasAudio = Boolean(stageState?.audio?.assetId || stageState?.audio?.url);
+  if (stageHasAudio) return;
+
+  if (activeAud.kind === 'youtube' && activeAud.url) {
+    client.send({
+      type: 'remote:audio-control',
+      action: 'load-youtube',
+      itemId: activeAud.id,
+      title: activeAud.title,
+      url: activeAud.url,
+    });
+  } else if (activeAud.assetId && stageCachedAssets.has(activeAud.assetId)) {
+    client.send({
+      type: 'remote:audio-control',
+      action: 'load-track',
+      itemId: activeAud.id,
+      title: activeAud.title,
+      assetId: activeAud.assetId,
+    });
+  }
+}
+
+async function runPresyncLoop() {
+  if (presyncRunning || !client?.connected) return;
+  presyncRunning = true;
+  const myGen = ++presyncGeneration;
+
+  try {
+    do {
+      presyncRerunRequested = false;
+      const queue = buildPresyncQueue(library, links, stageCachedAssets);
+      if (queue.length === 0) {
+        await preloadActiveBgmOnStageIfIdle();
+        const hasAnyLocal =
+          library.audios.some((a) => a.kind !== 'youtube') ||
+          library.backgrounds.length > 0 ||
+          library.images.length > 0 ||
+          library.videos.length > 0 ||
+          library.decks.length > 0;
+        setPresyncStatus(hasAnyLocal ? 'מוכן במסך' : '', true);
+        break;
+      }
+
+      const total = queue.length;
+      let done = 0;
+
+      for (const task of queue) {
+        if (!client?.connected || myGen !== presyncGeneration) break;
+        if (stageCachedAssets.has(task.assetId)) {
+          done += 1;
+          continue;
+        }
+        setPresyncStatus(`מעלה מראש (${done + 1}/${total})`, false);
+        const ok = await ensureAssetOnStage(task.assetId, task.label, false, {
+          urgent: false,
+          optimizeIfHeavyImage: task.kind === 'background' || task.kind === 'image',
+        });
+        if (ok) {
+          done += 1;
+          // The moment the active local BGM arrives on Stage, load it silently so Play is 0ms instant!
+          if (task.kind === 'audio' && task.itemId === getActiveAudioItem()?.id) {
+            await preloadActiveBgmOnStageIfIdle();
+          }
+          // If the active background just arrived and Stage wasn't locked, apply it right away
+          if (task.kind === 'background' && task.itemId === library.activeBackgroundId && stageState && !stageState.bgLocked) {
+            client.send({ type: 'remote:set-background', assetId: task.assetId });
+          }
+        }
+        if (presyncRerunRequested) break;
+      }
+
+      if (!presyncRerunRequested && client?.connected && myGen === presyncGeneration) {
+        const remaining = buildPresyncQueue(library, links, stageCachedAssets);
+        if (remaining.length === 0) {
+          await preloadActiveBgmOnStageIfIdle();
+          setPresyncStatus('כל הקבצים מוכנים במסך', true);
+        }
+      }
+    } while (presyncRerunRequested && client?.connected && myGen === presyncGeneration);
+  } finally {
+    presyncRunning = false;
+  }
 }
 
 // --- Connection ---
@@ -286,7 +445,7 @@ function connectToSession(code, prefBroker = 0) {
     onStatusChange: (status, detail) => {
       if (status === 'connected') {
         setConnectionUI('online', '');
-        bgSyncPending = true;
+        initialSyncPending = true;
         client.send({ type: 'remote:links-request' });
       } else if (status === 'reconnecting') {
         const reasons = {
@@ -313,17 +472,13 @@ function connectToSession(code, prefBroker = 0) {
         }
       } else if (msg.type === 'state:sync' && msg.state) {
         stageState = msg.state;
-        if (bgSyncPending) {
-          bgSyncPending = false;
-          const bg = library.backgrounds.find((b) => b.id === library.activeBackgroundId);
-          if (bg && !stageState.bgLocked) {
-            ensureAssetOnStage(bg.assetId, 'רקע ראשי', false).then((ok) => {
-              if (ok) client.send({ type: 'remote:set-background', assetId: bg.assetId });
-            });
-          }
-        }
         if (Array.isArray(msg.state.cachedAssetIds)) {
           msg.state.cachedAssetIds.forEach((id) => stageCachedAssets.add(id));
+        }
+        if (initialSyncPending) {
+          initialSyncPending = false;
+          // Kick off automatic ordered background pre-sync: 1) local BGM -> 2) backgrounds -> 3) rundown list order!
+          schedulePresync();
         }
         renderStageState();
       } else if (msg.type === 'stage:video-progress' && (stageState?.visual?.type === 'video' || isLiveYoutube())) {
@@ -335,7 +490,7 @@ function connectToSession(code, prefBroker = 0) {
         stageState.audio.currentTime = msg.currentTime;
         stageState.audio.duration = msg.duration;
         stageState.audio.playing = msg.playing;
-        if (msg.playing && !stageState.audio.fadingOut) {
+        if (msg.playing && !stageState.audio.fadingOut && !stageState.audio.fadingIn) {
           audioTrackMeta.textContent = `מתנגן ברקע · ${formatTime(msg.currentTime)} / ${formatTime(msg.duration)}`;
         }
       }
@@ -358,12 +513,25 @@ const FILE_UPLOAD_SPECS = {
   backgrounds: { accept: 'image/*', multiple: false },
 };
 
+function switchBgAudioTab(tab = 'bg') {
+  const isBg = tab === 'bg';
+  tabBgBtn.classList.toggle('is-active', isBg);
+  tabBgBtn.setAttribute('aria-selected', String(isBg));
+  tabAudioBtn.classList.toggle('is-active', !isBg);
+  tabAudioBtn.setAttribute('aria-selected', String(!isBg));
+  bgPickerView.classList.toggle('hidden', !isBg);
+  audioPickerView.classList.toggle('hidden', isBg);
+  ytAudioForm.classList.add('hidden');
+  if (isBg) renderBgPickerList();
+  else renderAudioPickerList();
+}
+
 function openSheet(mode = 'picker', payload = null) {
   closeAnyOpenSwipe();
   addPickerView.classList.add('hidden');
   linkFormView.classList.add('hidden');
   renameFormView.classList.add('hidden');
-  bgPickerView.classList.add('hidden');
+  bgAudioManagerView.classList.add('hidden');
   settingsView.classList.add('hidden');
   resetAllConfirm.classList.add('hidden');
   resetAllBtn.classList.remove('hidden');
@@ -381,17 +549,17 @@ function openSheet(mode = 'picker', payload = null) {
     setTimeout(() => linkUrlInput.focus(), 60);
   } else if (mode === 'rename' && payload) {
     renamingEntry = payload;
-    addSheetTitle.textContent = 'שינוי שם להצגה ברשימה';
+    addSheetTitle.textContent = 'שינוי שם להצגה';
     renameInput.value = payload.item.title || '';
     renameFormView.classList.remove('hidden');
     setTimeout(() => {
       renameInput.focus();
       renameInput.select();
     }, 60);
-  } else if (mode === 'backgrounds') {
-    addSheetTitle.textContent = 'תמונת רקע ראשית';
-    bgPickerView.classList.remove('hidden');
-    renderBgPickerList();
+  } else if (mode === 'bg-audio') {
+    addSheetTitle.textContent = 'רקע ראשי ומוזיקת רקע';
+    bgAudioManagerView.classList.remove('hidden');
+    switchBgAudioTab(payload === 'audio' ? 'audio' : 'bg');
   } else if (mode === 'settings') {
     addSheetTitle.textContent = 'הגדרות ואיפוס';
     settingsView.classList.remove('hidden');
@@ -408,7 +576,12 @@ function closeSheet() {
 }
 
 openAddSheetBtn.addEventListener('click', () => openSheet('picker'));
-bgQuickBtn.addEventListener('click', () => openSheet('backgrounds'));
+bgQuickBtn.addEventListener('click', () => openSheet('bg-audio', 'bg'));
+quickAddBgBtn.addEventListener('click', () => openSheet('bg-audio', 'bg'));
+quickAddAudioBtn.addEventListener('click', () => openSheet('bg-audio', 'audio'));
+quickChangeAudioBtn.addEventListener('click', () => openSheet('bg-audio', 'audio'));
+tabBgBtn.addEventListener('click', () => switchBgAudioTab('bg'));
+tabAudioBtn.addEventListener('click', () => switchBgAudioTab('audio'));
 settingsBtn.addEventListener('click', () => openSheet('settings'));
 closeAddSheetBtn.addEventListener('click', closeSheet);
 addSheetBackdrop.addEventListener('click', (e) => {
@@ -435,14 +608,13 @@ addPickerView.querySelectorAll('.add-tile').forEach((tile) => {
         return;
       }
       openSheet('link');
-    } else if (kind === 'backgrounds') {
-      openSheet('backgrounds');
     } else {
       triggerFilePicker(kind);
     }
   });
 });
 
+// --- Background Manager Actions ---
 bgUploadNewBtn.addEventListener('click', () => triggerFilePicker('backgrounds'));
 bgRestoreDefaultBtn.addEventListener('click', async () => {
   library.activeBackgroundId = null;
@@ -450,7 +622,7 @@ bgRestoreDefaultBtn.addEventListener('click', async () => {
   client?.send({ type: 'remote:set-background', assetId: null });
   showToast('רקע ברירת המחדל הופעל');
   closeSheet();
-  updateRowStatesOnly();
+  renderDockControls();
 });
 
 async function renderBgPickerList() {
@@ -467,18 +639,67 @@ async function renderBgPickerList() {
   for (const bg of options) {
     const isActive = (bg.isDefault && !stageBgId) || (!bg.isDefault && bg.assetId === stageBgId);
     const url = bg.isDefault ? bg.url : await getObjectUrl(bg.thumbId || bg.assetId);
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `bg-option-card${isActive ? ' is-active' : ''}`;
-    btn.innerHTML = `<img class="bg-option-thumb" alt="" /><div class="bg-option-label"></div>`;
-    if (url) btn.querySelector('img').src = url;
-    btn.querySelector('.bg-option-label').textContent = isActive ? `✓ ${bg.title}` : bg.title;
-    btn.addEventListener('click', async () => {
+    const card = document.createElement('div');
+    card.className = `bg-option-card${isActive ? ' is-active' : ''}`;
+    card.setAttribute('role', 'button');
+    card.tabIndex = 0;
+
+    const img = document.createElement('img');
+    img.className = 'bg-option-thumb';
+    img.alt = '';
+    if (url) img.src = url;
+
+    const foot = document.createElement('div');
+    foot.className = 'bg-option-foot';
+    const lbl = document.createElement('div');
+    lbl.className = 'bg-option-label';
+    lbl.textContent = isActive ? `✓ ${bg.title}` : bg.title;
+    foot.appendChild(lbl);
+
+    if (!bg.isDefault) {
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'option-del-btn';
+      delBtn.title = 'מחק תמונת רקע';
+      delBtn.innerHTML = svgIcon('trash', 13);
+      delBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        await deleteBackgroundById(bg.id);
+        await renderBgPickerList();
+      });
+      foot.appendChild(delBtn);
+    }
+
+    card.append(img, foot);
+    card.addEventListener('click', async () => {
       await activateBackground(bg);
       closeSheet();
     });
-    bgPickerList.appendChild(btn);
+    bgPickerList.appendChild(card);
   }
+}
+
+async function deleteBackgroundById(bgId) {
+  const idx = library.backgrounds.findIndex((b) => b.id === bgId);
+  if (idx === -1) return;
+  const [removed] = library.backgrounds.splice(idx, 1);
+  if (removed.assetId) await deleteBlob(removed.assetId).catch(() => {});
+  if (removed.thumbId) await deleteBlob(removed.thumbId).catch(() => {});
+  if (library.activeBackgroundId === bgId) {
+    library.activeBackgroundId = library.backgrounds[0]?.id || null;
+    const nextBg = library.backgrounds[0];
+    if (client?.connected) {
+      if (nextBg) {
+        const ok = await ensureAssetOnStage(nextBg.assetId, 'רקע ראשי', true, { urgent: true, optimizeIfHeavyImage: true });
+        if (ok) client.send({ type: 'remote:set-background', assetId: nextBg.assetId });
+      } else {
+        client.send({ type: 'remote:set-background', assetId: null });
+      }
+    }
+  }
+  await saveLibrary(library);
+  renderDockControls();
+  showToast('תמונת הרקע נמחקה');
 }
 
 async function activateBackground(bg) {
@@ -487,13 +708,178 @@ async function activateBackground(bg) {
   if (client?.connected) {
     if (bg.isDefault) {
       client.send({ type: 'remote:set-background', assetId: null });
+    } else if (stageCachedAssets.has(bg.assetId)) {
+      // Already pre-synced on Stage -> INSTANT 0ms switch!
+      client.send({ type: 'remote:set-background', assetId: bg.assetId });
     } else {
-      const ok = await ensureAssetOnStage(bg.assetId, 'רקע ראשי', true);
+      const ok = await ensureAssetOnStage(bg.assetId, 'רקע ראשי', true, { urgent: true, optimizeIfHeavyImage: true });
       if (ok) client.send({ type: 'remote:set-background', assetId: bg.assetId });
     }
   }
   showToast('הרקע הראשי עודכן');
-  updateRowStatesOnly();
+  renderDockControls();
+}
+
+// --- Background Music Manager Actions (Local Audio File + Audio-Only YouTube) ---
+audioUploadNewBtn.addEventListener('click', () => triggerFilePicker('audios'));
+audioAddYtToggleBtn.addEventListener('click', () => {
+  ytAudioForm.classList.toggle('hidden');
+  if (!ytAudioForm.classList.contains('hidden')) {
+    ytAudioUrlInput.value = '';
+    ytAudioTitleInput.value = '';
+    ytAudioUrlInput.classList.remove('is-invalid');
+    setTimeout(() => ytAudioUrlInput.focus(), 50);
+  }
+});
+ytAudioCancelBtn.addEventListener('click', () => ytAudioForm.classList.add('hidden'));
+
+ytAudioForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const normalized = normalizeUrl(ytAudioUrlInput.value);
+  const info = normalized ? classifyUrl(normalized) : null;
+  if (!normalized || info?.kind !== 'youtube') {
+    ytAudioUrlInput.classList.add('is-invalid');
+    showToast('נא להדביק קישור תקין של YouTube');
+    ytAudioUrlInput.focus();
+    return;
+  }
+
+  const id = makeId('audyt');
+  const title = ytAudioTitleInput.value.trim() || `מוזיקת YouTube (${info.videoId || 'פלייליסט'})`;
+  const item = { id, kind: 'youtube', title, url: normalized, createdAt: Date.now() };
+  library.audios.unshift(item);
+  library.activeAudioId = id;
+  await saveLibrary(library);
+
+  ytAudioForm.classList.add('hidden');
+  await selectAndLoadAudioItem(item, true);
+  renderAudioPickerList();
+  renderDockControls();
+  closeSheet();
+  showToast('מוזיקת הרקע מ-YouTube הופעלה (שמע בלבד)');
+});
+
+async function selectAndLoadAudioItem(item, autoPlay = false) {
+  if (!item) return;
+  library.activeAudioId = item.id;
+  await saveLibrary(library);
+  renderDockControls();
+
+  if (!client?.connected) {
+    showToast('נשמר — יופעל אוטומטית בחיבור למסך');
+    return;
+  }
+
+  if (item.kind === 'youtube' && item.url) {
+    client.send({
+      type: 'remote:audio-control',
+      action: autoPlay ? 'play-youtube' : 'load-youtube',
+      itemId: item.id,
+      title: item.title,
+      url: item.url,
+    });
+  } else if (item.assetId) {
+    const ok = await ensureAssetOnStage(item.assetId, 'מוזיקת רקע', autoPlay, { urgent: autoPlay });
+    if (ok) {
+      client.send({
+        type: 'remote:audio-control',
+        action: autoPlay ? 'play-track' : 'load-track',
+        itemId: item.id,
+        title: item.title,
+        assetId: item.assetId,
+      });
+    }
+  }
+}
+
+async function deleteAudioById(audId) {
+  const idx = library.audios.findIndex((a) => a.id === audId);
+  if (idx === -1) return;
+  const [removed] = library.audios.splice(idx, 1);
+  if (removed.assetId) await deleteBlob(removed.assetId).catch(() => {});
+  if (stageState?.audio?.itemId === audId) {
+    client?.send({ type: 'remote:audio-control', action: 'stop' });
+  }
+  if (library.activeAudioId === audId) {
+    library.activeAudioId = library.audios[0]?.id || null;
+  }
+  await saveLibrary(library);
+  renderDockControls();
+  renderAudioPickerList();
+  showToast('מוזיקת הרקע נמחקה');
+}
+
+function renderAudioPickerList() {
+  audioPickerList.innerHTML = '';
+  const activeId = library.activeAudioId || library.audios[0]?.id || null;
+
+  if (!library.audios.length) {
+    const empty = document.createElement('div');
+    empty.className = 'audio-empty-hint';
+    empty.textContent = 'עדיין לא נוספה מוזיקת רקע. העלו קובץ שמע או הוסיפו קישור YouTube (שמע בלבד).';
+    audioPickerList.appendChild(empty);
+    return;
+  }
+
+  for (const aud of library.audios) {
+    const isSelected = aud.id === activeId;
+    const isPlaying = stageState?.audio?.itemId === aud.id && Boolean(stageState?.audio?.playing);
+    const isYt = aud.kind === 'youtube';
+    const isSynced = isYt || stageCachedAssets.has(aud.assetId);
+
+    const row = document.createElement('div');
+    row.className = `audio-option-row${isSelected ? ' is-active' : ''}`;
+
+    const info = document.createElement('div');
+    info.className = 'audio-option-info';
+    const titleEl = document.createElement('div');
+    titleEl.className = 'audio-option-title';
+    titleEl.textContent = aud.title || 'מוזיקת רקע';
+    const subEl = document.createElement('div');
+    subEl.className = 'audio-option-sub';
+    subEl.textContent = isYt
+      ? 'YouTube · שמע בלבד'
+      : isSynced
+      ? 'קובץ שמע · מוכן במסך ✓'
+      : 'קובץ שמע מקומי';
+    info.append(titleEl, subEl);
+
+    const btns = document.createElement('div');
+    btns.className = 'audio-option-btns';
+
+    const playBtn = document.createElement('button');
+    playBtn.type = 'button';
+    playBtn.className = `btn btn-xs ${isPlaying ? 'btn-clear' : 'btn-primary'}`;
+    playBtn.innerHTML = isPlaying ? `${svgIcon('pause', 13)}<span>השהה</span>` : `${svgIcon('play', 13)}<span>נגן</span>`;
+    playBtn.addEventListener('click', async () => {
+      if (stageState?.audio?.itemId === aud.id) {
+        client?.send({ type: 'remote:audio-control', action: 'toggle' });
+      } else {
+        await selectAndLoadAudioItem(aud, true);
+      }
+      closeSheet();
+    });
+
+    const renameBtn = document.createElement('button');
+    renameBtn.type = 'button';
+    renameBtn.className = 'm-btn';
+    renameBtn.title = 'שינוי שם';
+    renameBtn.innerHTML = svgIcon('rename', 13);
+    renameBtn.addEventListener('click', () => {
+      openSheet('rename', { type: 'audio', id: aud.id, item: aud });
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'option-del-btn';
+    delBtn.title = 'מחק';
+    delBtn.innerHTML = svgIcon('trash', 13);
+    delBtn.addEventListener('click', () => deleteAudioById(aud.id));
+
+    btns.append(playBtn, renameBtn, delBtn);
+    row.append(info, btns);
+    audioPickerList.appendChild(row);
+  }
 }
 
 // --- Links Ops + Add Link + Rename Any Entry ---
@@ -550,6 +936,7 @@ renameFormView.addEventListener('submit', async (e) => {
     await saveLibrary(library);
     lastListStructureSig = '';
     await renderUnifiedList(true);
+    renderDockControls();
     if (preview?.itemId === entry.id) previewTitle.textContent = nextTitle;
     showToast('השם עודכן');
   }
@@ -568,6 +955,7 @@ resetAllNoBtn.addEventListener('click', () => {
 });
 
 resetAllYesBtn.addEventListener('click', async () => {
+  presyncGeneration += 1;
   closePreview();
   await clearAllData().catch(() => {});
   library = createEmptyLibrary();
@@ -575,11 +963,13 @@ resetAllYesBtn.addEventListener('click', async () => {
   links = [];
   saveLinksCache([]);
   stageCachedAssets.clear();
+  setPresyncStatus('');
   if (client?.connected) {
     client.send({ type: 'remote:reset-all' });
   }
   lastListStructureSig = '';
   await renderUnifiedList(true);
+  renderDockControls();
   closeSheet();
   showToast('המערכת אופסה לחלוטין ומוכנה לאירוע חדש');
 });
@@ -608,7 +998,11 @@ fileUploadInput.addEventListener('change', async () => {
         });
       } else {
         const sorted = files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-        slideObjs = sorted.map((blob) => ({ blob, notes: '' }));
+        slideObjs = [];
+        for (let i = 0; i < sorted.length; i++) {
+          const optimized = await optimizeImageForStage(sorted[i]);
+          slideObjs.push({ blob: optimized, notes: '' });
+        }
         if (sorted.length > 1) title = `מצגת תמונות (${sorted.length} שקפים)`;
       }
 
@@ -636,12 +1030,13 @@ fileUploadInput.addEventListener('change', async () => {
       const newKeys = [];
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
-        setProgress(true, Math.round(((i + 1) / files.length) * 100), `שומר תמונה ${i + 1} מתוך ${files.length}...`);
+        setProgress(true, Math.round(((i + 1) / files.length) * 100), `מייעל ושומר תמונה ${i + 1} מתוך ${files.length}...`);
+        const optimized = await optimizeImageForStage(file);
         const id = makeId('img');
         const assetId = `${id}_blob`;
-        await putBlob(assetId, file);
+        await putBlob(assetId, optimized);
         let thumbId = null;
-        const thumbBlob = await createThumbnailBlob(file);
+        const thumbBlob = await createThumbnailBlob(optimized);
         if (thumbBlob) {
           thumbId = `${id}_t`;
           await putBlob(thumbId, thumbBlob);
@@ -666,27 +1061,44 @@ fileUploadInput.addEventListener('change', async () => {
       const id = makeId('aud');
       const assetId = `${id}_blob`;
       await putBlob(assetId, file);
-      library.audios.unshift({ id, title: baseName(file.name), assetId, createdAt: Date.now() });
-      library.order = prependToOrder(library.order, makeUnifiedKey('audio', id));
+      const item = { id, kind: 'file', title: baseName(file.name), assetId, createdAt: Date.now() };
+      library.audios.unshift(item);
+      library.activeAudioId = id;
       await saveLibrary(library);
-      showToast('מוזיקת הרקע נוספה לרשימה');
+      renderDockControls();
+      // Immediately send local BGM to Stage (loaded & ready!)
+      if (client?.connected) {
+        const ok = await ensureAssetOnStage(assetId, 'מוזיקת רקע', true, { urgent: true });
+        if (ok) {
+          client.send({
+            type: 'remote:audio-control',
+            action: 'load-track',
+            itemId: item.id,
+            title: item.title,
+            assetId,
+          });
+        }
+      }
+      showToast('מוזיקת הרקע נוספה ומוכנה לנגינה למעלה');
     } else if (kind === 'backgrounds') {
       const file = files[0];
+      setProgress(true, 35, 'מייעל תמונת רקע להחלפה מהירה...');
+      const optimized = await optimizeImageForStage(file, { maxWidth: 1920, maxHeight: 1080, quality: 0.84 });
       const id = makeId('bg');
       const assetId = `${id}_blob`;
-      await putBlob(assetId, file);
+      await putBlob(assetId, optimized);
       let thumbId = null;
-      const thumbBlob = await createThumbnailBlob(file);
+      const thumbBlob = await createThumbnailBlob(optimized);
       if (thumbBlob) {
         thumbId = `${id}_t`;
         await putBlob(thumbId, thumbBlob);
       }
       library.backgrounds.unshift({ id, title: baseName(file.name), assetId, thumbId, createdAt: Date.now() });
       library.activeBackgroundId = id;
-      library.order = prependToOrder(library.order, makeUnifiedKey('background', id));
       await saveLibrary(library);
+      renderDockControls();
       if (client?.connected) {
-        const ok = await ensureAssetOnStage(assetId, 'רקע ראשי', true);
+        const ok = await ensureAssetOnStage(assetId, 'רקע ראשי', true, { urgent: true });
         if (ok) client.send({ type: 'remote:set-background', assetId });
       }
       showToast('הרקע הראשי עודכן');
@@ -694,6 +1106,7 @@ fileUploadInput.addEventListener('change', async () => {
 
     lastListStructureSig = '';
     await renderUnifiedList(true);
+    schedulePresync();
   } catch (err) {
     console.error('[remote] Upload error:', err);
     showToast(err.message || 'שגיאה בהוספת הקובץ');
@@ -713,7 +1126,7 @@ async function pushDeckSlideLive(deck, slideIndex) {
   if (!deck || !deck.slides.length) return;
   const idx = Math.max(0, Math.min(slideIndex, deck.slides.length - 1));
   const slide = deck.slides[idx];
-  const ok = await ensureAssetOnStage(slide.assetId, `שקף ${idx + 1}`, true);
+  const ok = await ensureAssetOnStage(slide.assetId, `שקף ${idx + 1}`, true, { urgent: true });
   if (!ok) return;
   client.send({
     type: 'remote:go-live',
@@ -790,8 +1203,25 @@ ytVolumeSlider.addEventListener('input', () => {
 });
 ytVolumeSlider.addEventListener('change', () => { isDraggingYtVolume = false; });
 
-// Background Music Controls
-audioPlayPauseBtn.addEventListener('click', () => client?.send({ type: 'remote:audio-control', action: 'toggle' }));
+// Background Music Controls (File OR YouTube Audio-Only!)
+audioPlayPauseBtn.addEventListener('click', async () => {
+  if (!client?.connected) {
+    showToast('מסך הבמה לא מחובר כרגע');
+    return;
+  }
+  const stageHasAudio = Boolean(stageState?.audio?.assetId || stageState?.audio?.url);
+  if (stageHasAudio) {
+    client.send({ type: 'remote:audio-control', action: 'toggle' });
+    return;
+  }
+  const localAud = getActiveAudioItem();
+  if (localAud) {
+    await selectAndLoadAudioItem(localAud, true);
+  } else {
+    openSheet('bg-audio', 'audio');
+  }
+});
+
 audioFadeBtn.addEventListener('click', () => {
   client?.send({ type: 'remote:audio-control', action: 'fade-out' });
   showToast('דועך את מוזיקת הרקע בהדרגה...');
@@ -807,12 +1237,12 @@ audioVolumeSlider.addEventListener('input', () => {
 });
 audioVolumeSlider.addEventListener('change', () => { isDraggingVolume = false; });
 
-// --- Local Preview Panel ---
+// --- Local Preview Panel (Phone-only slide inspector for Decks) ---
 function openPreview(type, itemId, slideIndex = 0) {
   preview = { type, itemId, slideIndex };
   renderPreview();
   updateRowStatesOnly();
-  previewPanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  controllerMain.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
 function closePreview() {
@@ -862,7 +1292,7 @@ async function playEntryLive(entry, slideIndex = 0) {
     await pushDeckSlideLive(entry.item, slideIndex);
     showToast(`שקף ${slideIndex + 1} מוצג על המסך`);
   } else if (entry.type === 'image') {
-    const ok = await ensureAssetOnStage(entry.item.assetId, 'תמונה', true);
+    const ok = await ensureAssetOnStage(entry.item.assetId, 'תמונה', true, { urgent: true, optimizeIfHeavyImage: true });
     if (ok) {
       client.send({
         type: 'remote:go-live',
@@ -875,7 +1305,7 @@ async function playEntryLive(entry, slideIndex = 0) {
     }
   } else if (entry.type === 'video') {
     previewVideo.pause();
-    const ok = await ensureAssetOnStage(entry.item.assetId, 'סרטון', true);
+    const ok = await ensureAssetOnStage(entry.item.assetId, 'סרטון', true, { urgent: true });
     if (ok) {
       client.send({
         type: 'remote:go-live',
@@ -886,25 +1316,6 @@ async function playEntryLive(entry, slideIndex = 0) {
       });
       showToast('הסרטון הופעל על המסך');
     }
-  } else if (entry.type === 'audio') {
-    const isCurrent = stageState?.audio?.itemId === entry.id;
-    if (isCurrent) {
-      client?.send({ type: 'remote:audio-control', action: 'toggle' });
-    } else {
-      const ok = await ensureAssetOnStage(entry.item.assetId, 'מוזיקת רקע', true);
-      if (ok) {
-        client.send({
-          type: 'remote:audio-control',
-          action: 'play-track',
-          itemId: entry.id,
-          title: entry.item.title,
-          assetId: entry.item.assetId,
-        });
-        showToast(`מנגן ברקע: ${entry.item.title}`);
-      }
-    }
-  } else if (entry.type === 'background') {
-    await activateBackground(entry.item);
   } else if (entry.type === 'link') {
     if (!client?.connected) {
       showToast('לא מחובר למסך');
@@ -951,34 +1362,6 @@ async function renderPreview() {
   previewDeckTools.classList.add('hidden');
 
   const liveVis = stageState?.visual;
-
-  if (preview.type === 'image') {
-    const img = library.images.find((i) => i.id === preview.itemId);
-    if (!img) return closePreview();
-    previewTitle.textContent = img.title;
-    const url = await getObjectUrl(img.assetId);
-    if (url) {
-      previewImage.src = url;
-      previewImage.classList.remove('hidden');
-    }
-    goLiveBtn.disabled = false;
-    goLiveLabel.textContent = 'הצג תמונה על המסך';
-    previewIsLiveTag.classList.toggle('hidden', !(liveVis?.type === 'image' && liveVis.itemId === img.id));
-    return;
-  }
-
-  if (preview.type === 'video') {
-    const vid = library.videos.find((v) => v.id === preview.itemId);
-    if (!vid) return closePreview();
-    previewTitle.textContent = vid.title;
-    const url = await getObjectUrl(vid.assetId);
-    if (url && previewVideo.getAttribute('src') !== url) previewVideo.src = url;
-    previewVideo.classList.remove('hidden');
-    goLiveBtn.disabled = false;
-    goLiveLabel.textContent = 'הפעל סרטון על המסך';
-    previewIsLiveTag.classList.toggle('hidden', !(liveVis?.type === 'video' && liveVis.itemId === vid.id));
-    return;
-  }
 
   if (preview.type === 'deck') {
     const deck = library.decks.find((d) => d.id === preview.itemId);
@@ -1064,7 +1447,7 @@ async function renderPreview() {
   }
 }
 
-// --- Render Sticky Dock State (Live Program + Video/YouTube + Background Music) ---
+// --- Render Pinned Top Dock State (Live Program + Background Add/Switch + Background Music) ---
 function updateVideoProgressUI(currentTime, duration, playing, muted) {
   videoTimeCurrent.textContent = formatTime(currentTime);
   videoTimeDuration.textContent = formatTime(duration);
@@ -1108,8 +1491,68 @@ async function renderPresenterStrip(deck, slideIndex) {
   }
 }
 
+function renderDockControls() {
+  const vis = stageState?.visual || { type: 'idle' };
+  const isLive = vis.type !== 'idle';
+  const hasCustomBg = library.backgrounds.length > 0 || Boolean(stageState?.masterBackgroundAssetId);
+
+  // Master Background add/change button vs Clear-to-Background button
+  quickAddBgBtn.classList.toggle('hidden', isLive);
+  clearToBgBtn.classList.toggle('hidden', !isLive);
+  clearToBgBtn.disabled = !isLive;
+  quickAddBgLabel.textContent = hasCustomBg ? 'החלף רקע' : 'הוסף רקע';
+
+  // Background Music Strip: Empty "+ הוסף מוזיקת רקע" vs Active Player
+  const aud = stageState?.audio || {};
+  const localAud = getActiveAudioItem();
+  const stageHasTrack = Boolean(aud.assetId || aud.url);
+  const hasAnyAudio = stageHasTrack || Boolean(localAud);
+
+  musicEmptyState.classList.toggle('hidden', hasAnyAudio);
+  musicPlayerState.classList.toggle('hidden', !hasAnyAudio);
+  musicStrip.classList.toggle('is-playing', Boolean(aud.playing));
+  musicEq.classList.toggle('playing', Boolean(aud.playing));
+
+  if (hasAnyAudio) {
+    const isYt = stageHasTrack ? aud.sourceType === 'youtube' : localAud?.kind === 'youtube';
+    const title = stageHasTrack ? aud.title : localAud?.title;
+    audioTrackTitle.textContent = title || 'מוזיקת רקע';
+    audioSourceTag.classList.toggle('hidden', !isYt);
+
+    audioPlayPauseBtn.disabled = false;
+    audioStopBtn.disabled = !stageHasTrack || (!aud.playing && !aud.pausedByVideo);
+    audioFadeBtn.disabled = !stageHasTrack || !aud.playing || Boolean(aud.fadingOut);
+    audioLoopBtn.classList.toggle('loop-on', aud.loop !== false);
+    audioPlayIcon.innerHTML = svgIcon(aud.playing ? 'pause' : 'play', 14);
+
+    if (!stageHasTrack) {
+      audioTrackMeta.textContent = isYt ? 'YouTube שמע · הקש ▶ לניגון' : 'מוכן במסך · הקש ▶ לניגון';
+    } else if (aud.fadingOut) {
+      audioTrackMeta.textContent = 'דועך בהדרגה...';
+    } else if (aud.fadingIn) {
+      audioTrackMeta.textContent = 'חוזר בעלייה הדרגתית...';
+    } else if (aud.playing) {
+      audioTrackMeta.textContent = aud.duration > 0
+        ? `מתנגן · ${formatTime(aud.currentTime)} / ${formatTime(aud.duration)}`
+        : 'מתנגן ברקע...';
+    } else if (aud.pausedByVideo) {
+      audioTrackMeta.textContent = 'הושהתה בזמן סרטון · תחזור בסיומו';
+    } else {
+      audioTrackMeta.textContent = 'מושהה · מוכן לניגון';
+    }
+
+    if (!isDraggingVolume && typeof aud.volume === 'number') {
+      audioVolumeSlider.value = String(aud.volume);
+      audioVolumePct.textContent = `${Math.round(aud.volume * 100)}%`;
+    }
+  }
+}
+
 function renderStageState() {
-  if (!stageState) return;
+  if (!stageState) {
+    renderDockControls();
+    return;
+  }
   stageUnlockWarn.classList.toggle('hidden', Boolean(stageState.stageAudioUnlocked));
   qrToggleBtn.classList.toggle('qr-active', Boolean(stageState.showQr));
   qrToggleLabel.textContent = stageState.showQr ? 'QR מוצג' : 'QR';
@@ -1117,7 +1560,6 @@ function renderStageState() {
   const vis = stageState.visual || { type: 'idle' };
   const isLive = vis.type !== 'idle';
   liveCard.classList.toggle('is-live', isLive);
-  clearToBgBtn.disabled = !isLive;
   liveDeckControls.classList.add('hidden');
   liveVideoControls.classList.add('hidden');
   liveVideoVolRow.classList.add('hidden');
@@ -1128,7 +1570,8 @@ function renderStageState() {
     liveBadge.className = 'status-badge badge-idle';
     if (badgeIconWrap) badgeIconWrap.innerHTML = svgIcon('background', 13);
     liveBadgeText.textContent = 'רקע ראשי';
-    liveTitle.textContent = 'המסך מציג את הרקע הראשי';
+    const activeBgObj = library.backgrounds.find((b) => b.assetId === stageState.masterBackgroundAssetId);
+    liveTitle.textContent = activeBgObj ? `רקע פעיל: ${activeBgObj.title}` : 'המסך מציג את הרקע הראשי';
   } else if (vis.type === 'image') {
     liveBadge.className = 'status-badge badge-live';
     if (badgeIconWrap) badgeIconWrap.innerHTML = svgIcon('radio', 13);
@@ -1175,37 +1618,7 @@ function renderStageState() {
     updateVideoProgressUI(vis.currentTime, vis.duration, vis.playing, vis.muted);
   }
 
-  // Background Music Strip (Sticky inside top dock)
-  const aud = stageState.audio || {};
-  const hasTrack = Boolean(aud.assetId);
-  audioPlayPauseBtn.disabled = !hasTrack;
-  audioStopBtn.disabled = !hasTrack || (!aud.playing && !aud.pausedByVideo);
-  audioFadeBtn.disabled = !hasTrack || !aud.playing || Boolean(aud.fadingOut);
-  audioLoopBtn.classList.toggle('loop-on', Boolean(aud.loop));
-  musicStrip.classList.toggle('is-playing', Boolean(aud.playing));
-  musicEq.classList.toggle('playing', Boolean(aud.playing));
-
-  if (!hasTrack) {
-    audioTrackTitle.textContent = 'מוזיקת רקע';
-    audioTrackMeta.textContent = 'הוסיפו שמע והקישו ▶ לניגון ברקע';
-    audioPlayIcon.innerHTML = svgIcon('play', 14);
-  } else {
-    audioTrackTitle.textContent = aud.title || 'רצועת שמע';
-    audioTrackMeta.textContent = aud.fadingOut
-      ? 'דועך בהדרגה...'
-      : aud.playing
-      ? `מתנגן · ${formatTime(aud.currentTime)} / ${formatTime(aud.duration)}`
-      : aud.pausedByVideo
-      ? 'הושהתה בזמן סרטון · הקש ▶ להמשך'
-      : 'מושהה';
-    audioPlayIcon.innerHTML = svgIcon(aud.playing ? 'pause' : 'play', 14);
-  }
-
-  if (!isDraggingVolume && typeof aud.volume === 'number') {
-    audioVolumeSlider.value = String(aud.volume);
-    audioVolumePct.textContent = `${Math.round(aud.volume * 100)}%`;
-  }
-
+  renderDockControls();
   renderPreview();
   updateRowStatesOnly();
 }
@@ -1236,13 +1649,7 @@ async function deleteEntry(entry) {
     }
   }
 
-  if (entry.type === 'background' && library.activeBackgroundId === entry.id) {
-    library.activeBackgroundId = library.backgrounds[0]?.id || null;
-    const nextBg = library.backgrounds[0];
-    client?.send({ type: 'remote:set-background', assetId: nextBg?.assetId || null });
-  }
   if (stageState?.visual?.itemId === entry.id) client?.send({ type: 'remote:clear-visual' });
-  if (stageState?.audio?.itemId === entry.id) client?.send({ type: 'remote:audio-control', action: 'stop' });
   if (preview?.itemId === entry.id) closePreview();
 
   library.order = removeFromOrder(library.order, entry.uKey);
@@ -1275,17 +1682,24 @@ async function applyUnifiedReorder(fromIndex, toIndex) {
 
   lastListStructureSig = '';
   await renderUnifiedList(true);
+  // Recalculate background pre-sync order so upcoming items match the new rundown order!
+  schedulePresync();
 }
 
 // --- Fast State Patching on Existing Tiles (Zero DOM flicker!) ---
+function isEntryFullySynced(type, id, assetId) {
+  if (type === 'link') return true;
+  if (type === 'deck') {
+    const d = library.decks.find((x) => x.id === id);
+    return Boolean(d?.slides?.length && d.slides.every((s) => stageCachedAssets.has(s.assetId)));
+  }
+  return Boolean(assetId && stageCachedAssets.has(assetId));
+}
+
 function updateRowStatesOnly() {
   const liveVis = stageState?.visual;
-  const liveAud = stageState?.audio;
-  const stageBgId = stageState
-    ? stageState.masterBackgroundAssetId
-    : library.backgrounds.find((b) => b.id === library.activeBackgroundId)?.assetId || null;
-
   const rows = unifiedListEl.querySelectorAll('.swipe-item');
+
   rows.forEach((row) => {
     const type = row.dataset.type;
     const id = row.dataset.id;
@@ -1298,13 +1712,9 @@ function updateRowStatesOnly() {
       (type === 'link' && (liveVis?.type === 'link' || liveVis?.type === 'video') && liveVis.itemId === id);
 
     const isPrev = preview && preview.type === type && preview.itemId === id;
-    const isPlayingAudio = type === 'audio' && liveAud?.itemId === id && Boolean(liveAud?.playing);
-    const isActiveBg = type === 'background' && Boolean(stageBgId && assetId === stageBgId);
 
     row.classList.toggle('is-live', Boolean(isLive));
     row.classList.toggle('is-preview', Boolean(isPrev));
-    row.classList.toggle('is-playing-audio', Boolean(isPlayingAudio));
-    row.classList.toggle('is-active-bg', Boolean(isActiveBg));
 
     const pill = row.querySelector('.state-pill');
     if (pill) {
@@ -1314,31 +1724,22 @@ function updateRowStatesOnly() {
       } else if (isPrev) {
         pill.className = 'state-pill pill-preview';
         pill.innerHTML = `${svgIcon('eye', 11)}<span>תצוגה</span>`;
-      } else if (isPlayingAudio) {
-        pill.className = 'state-pill pill-playing';
-        pill.innerHTML = `${svgIcon('music', 11)}<span>מתנגן</span>`;
-      } else if (isActiveBg) {
-        pill.className = 'state-pill pill-bg-active';
-        pill.innerHTML = `${svgIcon('check', 11)}<span>רקע פעיל</span>`;
       } else {
         pill.className = 'state-pill hidden';
         pill.textContent = '';
       }
     }
 
+    const syncPill = row.querySelector('.row-sync-pill');
+    if (syncPill && type !== 'link') {
+      const ready = isEntryFullySynced(type, id, assetId);
+      syncPill.classList.toggle('hidden', !ready);
+    }
+
     const playBtn = row.querySelector('.row-play-btn');
     if (playBtn) {
       playBtn.classList.toggle('is-live-btn', Boolean(isLive));
-      playBtn.classList.toggle('is-active-btn', Boolean(isPlayingAudio || isActiveBg));
-      if (type === 'audio') {
-        playBtn.innerHTML = isPlayingAudio
-          ? `${svgIcon('pause', 13)}<span>השהה</span>`
-          : `${svgIcon('play', 13)}<span>נגן</span>`;
-      } else if (type === 'background') {
-        playBtn.innerHTML = isActiveBg
-          ? `${svgIcon('check', 13)}<span>פעיל</span>`
-          : `${svgIcon('play', 13)}<span>הגדר</span>`;
-      } else if (isLive) {
+      if (isLive) {
         playBtn.innerHTML = `${svgIcon('radio', 13)}<span>בשידור</span>`;
       } else {
         playBtn.innerHTML = `${svgIcon('play', 13)}<span>הפעל</span>`;
@@ -1352,12 +1753,10 @@ const TYPE_SVG_MAP = {
   deck: 'slides',
   image: 'image',
   video: 'video',
-  audio: 'music',
-  background: 'background',
   link: 'link',
 };
 
-// --- Render Unified List ---
+// --- Render Unified Rundown List (NO backgrounds or audio here!) ---
 async function renderUnifiedList(force = false) {
   const allEntries = buildUnifiedList(library, links);
   currentVisibleEntries = allEntries;
@@ -1382,7 +1781,7 @@ async function renderUnifiedList(force = false) {
     empty.innerHTML = `
       <div class="empty-state-ic">${svgIcon('slides', 26)}</div>
       <div><strong>הרשימה ריקה ומוכנה לאירוע</strong></div>
-      <div>לחצו על <strong>"+ הוסף תוכן לרשימה"</strong> למעלה כדי להוסיף מצגות, תמונות, סרטונים, מוזיקת רקע או קישורים.</div>
+      <div>לחצו על <strong>"+ הוסף תוכן לרשימה"</strong> למעלה כדי להוסיף מצגות, תמונות, סרטונים או קישורים.</div>
     `;
     unifiedListEl.appendChild(empty);
     return;
@@ -1394,7 +1793,7 @@ async function renderUnifiedList(force = false) {
         const s0 = entry.item.slides?.[0];
         return s0 ? getObjectUrl(s0.thumbId || s0.assetId) : Promise.resolve(null);
       }
-      if (entry.type === 'image' || entry.type === 'background') {
+      if (entry.type === 'image') {
         return getObjectUrl(entry.item.thumbId || entry.item.assetId);
       }
       return Promise.resolve(null);
@@ -1453,7 +1852,7 @@ async function renderUnifiedList(force = false) {
       thumb.appendChild(ph);
     }
 
-    // 2. Title + Type Pill + Live/Preview State Pill
+    // 2. Title + Type Pill + Synced indicator + Live State Pill
     const body = document.createElement('div');
     body.className = 'row-body';
     const titleEl = document.createElement('div');
@@ -1489,13 +1888,40 @@ async function renderUnifiedList(force = false) {
     typePill.innerHTML = `${svgIcon(pillIcon, 11)}<span>${pillLabel}</span>`;
     metaRow.appendChild(typePill);
 
+    if (entry.type !== 'link') {
+      const syncPill = document.createElement('span');
+      syncPill.className = 'row-sync-pill hidden';
+      syncPill.innerHTML = `${svgIcon('synced', 11)}<span>מוכן</span>`;
+      metaRow.appendChild(syncPill);
+    }
+
     const statePill = document.createElement('span');
     statePill.className = 'state-pill hidden';
     metaRow.appendChild(statePill);
 
     body.append(titleEl, metaRow);
 
-    // 3. Clear Dedicated Play / Show Button on EVERY Tile
+    // 3. Action Buttons Group: Dedicated Play Button ONLY activates playback! (Plus optional Eye preview for decks)
+    const btnGroup = document.createElement('div');
+    btnGroup.className = 'row-actions-group no-swipe no-drag';
+
+    if (entry.type === 'deck') {
+      const prevBtn = document.createElement('button');
+      prevBtn.type = 'button';
+      prevBtn.className = 'row-preview-btn no-swipe no-drag';
+      prevBtn.title = 'עיון בשקפים בטלפון בלבד';
+      prevBtn.setAttribute('aria-label', 'עיון בשקפים בטלפון');
+      prevBtn.innerHTML = svgIcon('eye', 16);
+      prevBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeAnyOpenSwipe();
+        const liveVis = stageState?.visual;
+        const isLive = liveVis?.type === 'deck' && liveVis.itemId === entry.id;
+        openPreview('deck', entry.id, isLive ? liveVis.slideIndex || 0 : 0);
+      });
+      btnGroup.appendChild(prevBtn);
+    }
+
     const playBtn = document.createElement('button');
     playBtn.type = 'button';
     playBtn.className = 'row-play-btn no-swipe no-drag';
@@ -1507,17 +1933,19 @@ async function renderUnifiedList(force = false) {
       const slideIdx = entry.type === 'deck' && liveVis?.itemId === entry.id ? liveVis.slideIndex || 0 : 0;
       playEntryLive(entry, slideIdx);
     });
+    btnGroup.appendChild(playBtn);
 
-    surface.append(thumb, body, playBtn);
+    surface.append(thumb, body, btnGroup);
     wrapper.append(actions, surface);
 
-    // Long-Press Floating Drag-to-Reorder (no dots, no reorder button!)
+    // Conflict-free Long-Press Floating Drag-to-Reorder
     const dragCtrl = attachLongPressDrag(unifiedListEl, wrapper, index, {
+      scrollContainer: controllerMain,
       onDragStart: () => closeAnyOpenSwipe(),
       onReorder: (fromIdx, toIdx) => applyUnifiedReorder(fromIdx, toIdx),
     });
 
-    // Swipe-to-Delete with Confirmation Stop + Rename
+    // Swipe-to-Delete with Confirmation Stop + Rename (Tapping the tile body itself NEVER plays!)
     attachSwipeDelete(wrapper, surface, {
       label: entry.item.title || 'פריט',
       isDragActive: () => dragCtrl.isDragging(),
@@ -1527,17 +1955,7 @@ async function renderUnifiedList(force = false) {
       onDelete: () => deleteEntry(entry),
       onRename: () => openSheet('rename', entry),
       onTap: () => {
-        if (entry.type === 'deck') {
-          const liveVis = stageState?.visual;
-          const isLive = liveVis?.type === 'deck' && liveVis.itemId === entry.id;
-          openPreview('deck', entry.id, isLive ? liveVis.slideIndex || 0 : 0);
-        } else if (entry.type === 'image') {
-          openPreview('image', entry.id);
-        } else if (entry.type === 'video') {
-          openPreview('video', entry.id);
-        } else {
-          playEntryLive(entry);
-        }
+        // Deliberately no-op: ONLY the dedicated "הפעל" button starts playback!
       },
     });
 
@@ -1557,6 +1975,7 @@ document.addEventListener('pointerdown', (e) => {
 async function init() {
   hydrateStaticIcons();
   library = await loadLibrary();
+  renderDockControls();
   await renderUnifiedList(true);
 
   const params = new URLSearchParams(window.location.search);

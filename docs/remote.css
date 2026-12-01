@@ -49,20 +49,19 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-/* Disable annoying text selection across the entire remote UI */
+/* Disable annoying text selection across the entire remote UI + lock viewport so top dock NEVER scrolls away */
 html,
 body {
-  min-height: 100%;
+  height: 100%;
+  overflow: hidden;
   background: var(--bg);
   background-image:
     radial-gradient(ellipse 95% 45% at 50% -12%, rgba(56, 189, 248, 0.14), transparent 62%),
     radial-gradient(ellipse 65% 40% at 88% 20%, rgba(129, 140, 248, 0.09), transparent 55%),
     radial-gradient(ellipse 50% 35% at 10% 80%, rgba(245, 158, 11, 0.05), transparent 55%);
-  background-attachment: fixed;
   color: var(--text);
   font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Heebo', 'Rubik', Arial, sans-serif;
   line-height: 1.4;
-  overflow-x: hidden;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
@@ -75,9 +74,10 @@ textarea {
   -webkit-touch-callout: default;
 }
 
-body.is-reordering-active {
+body.is-reordering-active,
+body.is-reordering-active .main-content {
   touch-action: none;
-  overflow: hidden;
+  overscroll-behavior: none;
 }
 
 .hidden {
@@ -103,21 +103,25 @@ body.is-reordering-active {
 .app-shell {
   max-width: 720px;
   margin: 0 auto;
-  min-height: 100dvh;
+  height: 100%;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
-  padding-bottom: calc(28px + env(safe-area-inset-bottom, 0px));
+  overflow: hidden;
 }
 
 /* ==========================================================================
-   STICKY TOP COMMAND DOCK (Header + Master Background / Live + Background Music)
+   PERMANENTLY PINNED TOP COMMAND DOCK (Header + Live/Master BG + Background Music)
    ========================================================================== */
 .sticky-dock {
-  position: sticky;
-  top: 0;
+  flex: 0 0 auto;
+  max-height: 58dvh;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  position: relative;
   z-index: 40;
   padding: calc(8px + env(safe-area-inset-top, 0px)) 12px 10px;
-  background: rgba(6, 10, 20, 0.88);
+  background: rgba(6, 10, 20, 0.94);
   backdrop-filter: blur(22px) saturate(1.25);
   -webkit-backdrop-filter: blur(22px) saturate(1.25);
   border-bottom: 1px solid var(--border-strong);
@@ -367,11 +371,34 @@ body.is-reordering-active {
   text-overflow: ellipsis;
 }
 
+.live-header-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-dock-add {
+  background: var(--accent-bg);
+  color: #e0f2fe;
+  border: 1.5px solid rgba(56, 189, 248, 0.52);
+  min-height: 36px;
+  padding: 0 11px;
+  font-size: 12.5px;
+  font-weight: 800;
+  border-radius: 10px;
+  flex-shrink: 0;
+}
+
+.btn-dock-add:hover {
+  background: rgba(56, 189, 248, 0.25);
+}
+
 .btn-clear {
   background: rgba(245, 158, 11, 0.15);
   color: #fef3c7;
   border: 1.5px solid var(--live-border);
-  min-height: 38px;
+  min-height: 36px;
   padding: 0 12px;
   font-size: 13px;
   flex-shrink: 0;
@@ -410,6 +437,49 @@ body.is-reordering-active {
 .music-strip.is-playing {
   border-color: rgba(56, 189, 248, 0.55);
   box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.12);
+}
+
+.music-empty-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.music-empty-ic {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: var(--accent-bg);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.music-player-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.music-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.music-source-tag {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--preview-bg);
+  border: 1px solid var(--preview-border);
+  color: #ddd6fe;
+  font-size: 10px;
+  font-weight: 800;
 }
 
 .music-top-row {
@@ -759,12 +829,24 @@ body.is-reordering-active {
   color: #fde68a;
 }
 
-/* ---------- Main Scroll Area ---------- */
+/* ---------- Independently Scrollable Rundown Area ---------- */
 .main-content {
-  padding: 12px 12px 24px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  padding: 12px 12px calc(30px + env(safe-area-inset-bottom, 0px));
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.pair-prompt {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .add-hero-bar {
@@ -998,10 +1080,30 @@ body.is-reordering-active {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 0 4px;
   font-size: 11.5px;
   color: var(--text-muted);
+}
+
+.presync-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-bg);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #bae6fd;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.presync-badge.is-done {
+  background: rgba(56, 189, 248, 0.08);
+  border-color: rgba(56, 189, 248, 0.25);
+  color: #7dd3fc;
 }
 
 .unified-list {
@@ -1047,6 +1149,13 @@ body.is-reordering-active {
 .swipe-item.swipe-open,
 .swipe-item.swipe-dragging {
   background: #1b0a12;
+}
+
+/* Subtle tactile press feedback right before floating lift */
+.swipe-item.is-holding .swipe-surface {
+  transform: scale(0.982);
+  border-color: rgba(56, 189, 248, 0.6);
+  transition: transform 160ms ease, border-color 160ms ease;
 }
 
 /* Long-press floating drag placeholder & elevated ghost */
@@ -1141,18 +1250,18 @@ body.is-reordering-active {
   font-size: 11.5px;
 }
 
-/* Foreground Tile Surface */
+/* Foreground Tile Surface (Inert on tap — only explicit Play button activates!) */
 .swipe-surface {
   position: relative;
   z-index: 2;
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 10px;
   padding: 9px 10px;
   background: linear-gradient(180deg, #121b30 0%, #0f172a 100%);
   border: 1.5px solid var(--border);
   border-radius: 15px;
-  cursor: pointer;
+  cursor: default;
   will-change: transform;
   transition: background 150ms ease, border-color 180ms ease, box-shadow 180ms ease;
 }
@@ -1298,6 +1407,45 @@ body.is-reordering-active {
 .state-pill.pill-preview { background: var(--preview); color: #060a14; }
 .state-pill.pill-playing { background: var(--accent); color: #060a14; }
 .state-pill.pill-bg-active { background: var(--accent-bg); color: #e0f2fe; border: 1px solid rgba(56, 189, 248, 0.5); }
+
+.row-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #7dd3fc;
+}
+
+.row-actions-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.row-preview-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 40px;
+  border-radius: 11px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: #cbd5e1;
+  cursor: pointer;
+  transition: transform 100ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.row-preview-btn:active {
+  transform: scale(0.92);
+}
+
+.row-preview-btn:hover {
+  border-color: var(--preview-border);
+  color: #ddd6fe;
+}
 
 /* Clear Play / Show Button on EVERY Tile */
 .row-play-btn {
@@ -1532,12 +1680,49 @@ body.is-reordering-active {
 
 .sheet-form-actions { display: flex; gap: 8px; }
 
-/* Quick Background Picker */
-.bg-picker-view { display: flex; flex-direction: column; gap: 12px; }
+/* Unified Master Background & Background Music Manager */
+.bg-audio-manager { display: flex; flex-direction: column; gap: 12px; }
+
+.sheet-seg-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 13px;
+  background: rgba(6, 10, 20, 0.72);
+  border: 1px solid var(--border);
+}
+
+.sheet-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 800;
+  cursor: pointer;
+  transition: background 160ms ease, color 160ms ease, border-color 160ms ease;
+}
+
+.sheet-seg-btn.is-active {
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.85), rgba(2, 132, 199, 0.85));
+  border-color: rgba(125, 211, 252, 0.45);
+  color: #ffffff;
+}
+
+.bg-picker-view,
+.audio-picker-view { display: flex; flex-direction: column; gap: 12px; }
 .bg-picker-actions { display: flex; gap: 8px; }
 .bg-picker-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 
 .bg-option-card {
+  position: relative;
   border-radius: 13px;
   overflow: hidden;
   border: 2px solid var(--border);
@@ -1562,13 +1747,105 @@ body.is-reordering-active {
   background: #020617;
 }
 
+.bg-option-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 9px;
+}
+
 .bg-option-label {
-  padding: 8px 10px;
   font-size: 12px;
   font-weight: 700;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
+
+.option-del-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid rgba(225, 29, 72, 0.4);
+  background: var(--danger-bg);
+  color: #fda4af;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.yt-audio-form {
+  background: rgba(6, 10, 20, 0.65);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 14px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.audio-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.audio-option-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 11px;
+  border-radius: 13px;
+  background: rgba(16, 23, 40, 0.92);
+  border: 1.5px solid var(--border);
+}
+
+.audio-option-row.is-active {
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.1);
+}
+
+.audio-option-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.audio-option-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.audio-option-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.audio-option-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.audio-empty-hint {
+  text-align: center;
+  padding: 18px 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--border-strong);
+  color: var(--text-muted);
+  font-size: 13px;
 }
 
 /* Settings & Reset All */

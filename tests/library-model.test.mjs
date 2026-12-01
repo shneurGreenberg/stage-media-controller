@@ -39,14 +39,14 @@ test('detectUploadCategory classifies presentations, images, videos, audio, and 
   assert.equal(detectUploadCategory([]), null);
 });
 
-test('buildUnifiedList merges all media types in saved order with new local uploads on top', () => {
+test('buildUnifiedList merges rundown items in saved order and excludes backgrounds & background audio', () => {
   const lib = {
     order: ['link:l1', 'image:img1', 'stale:missing'],
     decks: [{ id: 'd1', title: 'מצגת פתיחה', slides: [{ assetId: 'a' }], createdAt: 500 }],
     images: [{ id: 'img1', title: 'תמונה 1', assetId: 'i1', createdAt: 100 }],
     videos: [{ id: 'v1', title: 'וידאו חדש', assetId: 'v1b', createdAt: 900 }],
     audios: [{ id: 'a1', title: 'ניגון רקע', assetId: 'a1b', createdAt: 300 }],
-    backgrounds: [],
+    backgrounds: [{ id: 'bg1', title: 'רקע ראשי', assetId: 'bg1b', createdAt: 800 }],
   };
   const links = [
     { id: 'l1', title: 'קישור 1', url: 'https://youtu.be/aaa' },
@@ -54,10 +54,11 @@ test('buildUnifiedList merges all media types in saved order with new local uplo
   ];
 
   const unified = buildUnifiedList(lib, links);
-  // Unseen local items newest-first -> saved order (without stale) -> unseen links
+  // Unseen local rundown items newest-first -> saved order (without stale) -> unseen links
+  // Backgrounds and background audio live in the sticky top dock ONLY, never in the main list.
   assert.deepEqual(
     unified.map((e) => e.uKey),
-    ['video:v1', 'deck:d1', 'audio:a1', 'link:l1', 'image:img1', 'link:l2']
+    ['video:v1', 'deck:d1', 'link:l1', 'image:img1', 'link:l2']
   );
 });
 

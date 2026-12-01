@@ -15,7 +15,7 @@ export const RELAY_BROKERS = [
 ];
 
 export const CHUNK_SIZE = 48 * 1024;      // Raw binary chunk size over direct WebRTC DataChannel
-export const WSS_CHUNK_SIZE = 24 * 1024;  // Base64-safe chunk size over WSS/MQTT fallback
+export const WSS_CHUNK_SIZE = 44 * 1024;  // Base64-safe chunk size over WSS/MQTT fallback (~58KB per packet)
 const HIGH_WATER_MARK = 512 * 1024;
 const LOW_WATER_MARK = 192 * 1024;
 const ASSET_ACK_TIMEOUT_MS = 60000;
@@ -693,7 +693,7 @@ export class RemoteClient {
     return frame.buffer;
   }
 
-  async sendAsset(assetId, blob, onProgress) {
+  async sendAsset(assetId, blob, onProgress, { shouldPause } = {}) {
     if (!this.connected || !blob) return false;
     if (this.inflightTransfers.has(assetId)) {
       return this.inflightTransfers.get(assetId);
@@ -742,6 +742,13 @@ export class RemoteClient {
 
       for (let i = 0; i < totalChunks; i++) {
         if (!this.connected) throw new Error('החיבור למסך הבמה נותק במהלך ההעברה');
+        // Yield cleanly to urgent live commands/transfers when running as background pre-sync
+        if (typeof shouldPause === 'function') {
+          while (shouldPause() && this.connected) {
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          if (!this.connected) throw new Error('החיבור למסך הבמה נותק במהלך ההעברה');
+        }
         if (useRtc && this.dc && this.dc.readyState === 'open') {
           await this._waitBackpressure(this.dc);
           this.dc.send(this._packRtcBinaryFrame({ type: 'asset:chunk', assetId, index: i }, chunks[i]));
@@ -755,7 +762,7 @@ export class RemoteClient {
             b64: arrayBufferToBase64(chunks[i]),
           });
         }
-        if (onProgress && (i % 3 === 0 || i === totalChunks - 1)) {
+        if (onProgress && (i % 2 === 0 || i === totalChunks - 1)) {
           onProgress(Math.round(((i + 1) / totalChunks) * 100));
         }
       }

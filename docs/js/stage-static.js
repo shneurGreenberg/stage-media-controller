@@ -16,6 +16,7 @@ const slideImgB = document.getElementById('slideImgB');
 const videoLayer = document.getElementById('videoLayer');
 const stageVideo = document.getElementById('stageVideo');
 const bgAudio = document.getElementById('bgAudio');
+let bgYtFrame = document.getElementById('bgYtFrame');
 const qrOverlay = document.getElementById('qrOverlay');
 const qrImage = document.getElementById('qrImage');
 const qrCodeText = document.getElementById('qrCodeText');
@@ -25,7 +26,7 @@ const unlockBanner = document.getElementById('unlockBanner');
 const qrMiniBtn = document.getElementById('qrMiniBtn');
 const qrCard = document.getElementById('qrCard');
 const linkLayer = document.getElementById('linkLayer');
-const linkFrame = document.getElementById('linkFrame');
+let linkFrame = document.getElementById('linkFrame');
 const linkFallback = document.getElementById('linkFallback');
 const linkFallbackTitle = document.getElementById('linkFallbackTitle');
 const linkFallbackBtn = document.getElementById('linkFallbackBtn');
@@ -45,8 +46,19 @@ let currentBgUrl = DEFAULT_BG_URL;
 let activeSlideSlot = 'A';
 let currentSlideAssetId = null;
 let currentVideoAssetId = null;
+let videoPlayToken = 0;
+
+// Background Audio Engine state (unified for Local File AND Audio-Only YouTube)
+let bgmSourceType = null; // null | 'file' | 'youtube'
 let currentAudioAssetId = null;
-let fadeOutAnimFrame = null;
+let currentAudioYtUrl = null;
+let bgmYtLoaded = false;
+let bgmYtPlayerState = null;
+let bgmYtFallbackMuted = false;
+let bgmYtWatchdog = null;
+let bgmYtTimers = [];
+let currentBgmLevel = 0.75; // live 0..1 level for smooth fade-out & reverse fade-in
+let fadeTimer = null;
 let duckingForVideo = false;
 let videoStopTimer = null;
 let linkClearTimer = null;
@@ -64,7 +76,7 @@ const state = {
   masterBackgroundAssetId: null,
   bgLocked: false,
   visual: {
-    type: 'idle', // 'idle' | 'image' | 'video' | 'deck'
+    type: 'idle', // 'idle' | 'image' | 'video' | 'deck' | 'link'
     itemId: null,
     title: '',
     assetId: null,
@@ -79,13 +91,16 @@ const state = {
   audio: {
     itemId: null,
     title: '',
+    sourceType: null, // null | 'file' | 'youtube'
     assetId: null,
+    url: null,
     playing: false,
     volume: 0.75,
     loop: true,
     currentTime: 0,
     duration: 0,
     fadingOut: false,
+    fadingIn: false,
     pausedByVideo: false,
   },
 };
@@ -150,8 +165,12 @@ function unlockStageMedia(enterFullscreen = true) {
     if (state.visual.type === 'video' && state.visual.playing && stageVideo.paused) {
       stageVideo.play().catch(() => {});
     }
-    if (state.audio.playing && bgAudio.paused) {
-      bgAudio.play().catch(() => {});
+    if (state.audio.playing) {
+      if (bgmSourceType === 'file' && bgAudio.paused) {
+        bgAudio.play().catch(() => {});
+      } else if (bgmSourceType === 'youtube' && bgmYtLoaded) {
+        bgmYtUnmuteAndPlay();
+      }
     }
     broadcastState();
   }
@@ -243,6 +262,36 @@ async function setMasterBackground(assetId) {
   });
 }
 
+// --- Fresh iframe replacement (prevents Chromium black-video-with-audio compositor reuse bug) ---
+function replaceLinkFrame() {
+  const fresh = document.createElement('iframe');
+  fresh.id = 'linkFrame';
+  fresh.className = 'link-frame';
+  fresh.title = 'link';
+  fresh.allow = 'autoplay; fullscreen; encrypted-media; picture-in-picture';
+  fresh.allowFullscreen = true;
+  fresh.referrerPolicy = 'strict-origin-when-cross-origin';
+  fresh.addEventListener('load', onLinkFrameLoad);
+  linkFrame.replaceWith(fresh);
+  linkFrame = fresh;
+  return fresh;
+}
+
+function replaceBgYtFrame() {
+  const fresh = document.createElement('iframe');
+  fresh.id = 'bgYtFrame';
+  fresh.className = 'bg-yt-frame';
+  fresh.title = 'background-music';
+  fresh.allow = 'autoplay; encrypted-media';
+  fresh.referrerPolicy = 'strict-origin-when-cross-origin';
+  fresh.tabIndex = -1;
+  fresh.setAttribute('aria-hidden', 'true');
+  fresh.addEventListener('load', onBgYtFrameLoad);
+  bgYtFrame.replaceWith(fresh);
+  bgYtFrame = fresh;
+  return fresh;
+}
+
 // --- Mutually Exclusive Visual Layer Stopper (Prevents overlapping video / YouTube / slides) ---
 function stopAllVisuals(except = null) {
   if (except !== 'visual') {
@@ -250,6 +299,7 @@ function stopAllVisuals(except = null) {
     currentSlideAssetId = null;
   }
   if (except !== 'video') {
+    videoPlayToken += 1;
     clearTimeout(videoStopTimer);
     videoStopTimer = null;
     videoLayer.classList.remove('visible');
@@ -300,14 +350,7 @@ async function showVisualAsset(assetId) {
   });
 }
 
-function hideVisualLayer() {
-  visualStage.classList.remove('visible');
-  currentSlideAssetId = null;
-}
-
-// --- YouTube sound handling ---
-// Goal: YouTube links play WITH sound. If the browser blocks autoplay-with-sound we start muted and
-// unmute automatically on the first gesture on the stage (or when the phone asks for it).
+// --- Visual YouTube sound & playback handling ---
 const GESTURE_KEY = 'smc_stage_gesture';
 let gestureRemembered = false;
 try { gestureRemembered = sessionStorage.getItem(GESTURE_KEY) === '1'; } catch { /* ignore */ }
@@ -318,7 +361,7 @@ let ytWatchdog = null;
 let ytTimers = [];
 let ytAutoUnmuteTries = 0;
 let ytHasError = false;
-let ytUserMuted = false; // phone asked for mute: never auto-unmute against that
+let ytUserMuted = false;
 
 function ytIsLive() {
   return state.visual.type === 'link' && state.visual.linkKind === 'youtube';
@@ -349,20 +392,48 @@ function ytUnmute() {
 function ytBegin(info, url) {
   ytReset();
   ytVolume = 100;
-  linkFrame.src = youtubeEmbedUrl(info, { muted: false });
-  // If playback never starts (autoplay with sound blocked), restart muted; first gesture will unmute.
+  // Make layer visible BEFORE mounting a fresh iframe so Chromium renders video frames from frame 1.
+  linkLayer.classList.add('visible');
+  const frame = replaceLinkFrame();
+  frame.src = youtubeEmbedUrl(info, { muted: false });
+
+  // Watchdog: if autoplay with sound is blocked by browser policy, reload muted; first gesture unmutes.
   ytWatchdog = setTimeout(() => {
     if (!ytIsLive() || currentLinkUrl !== url) return;
-    if (!ytHasError && ytPlayerState !== null && ytPlayerState !== 1 && ytPlayerState !== 3) {
+    if (!ytHasError && ytPlayerState !== 1 && ytPlayerState !== 3) {
       ytFallbackMuted = true;
       ytPlayerState = null;
-      linkFrame.src = youtubeEmbedUrl(info, { muted: true });
+      const mutedFrame = replaceLinkFrame();
+      mutedFrame.src = youtubeEmbedUrl(info, { muted: true });
       state.visual.ytMuted = true;
       broadcastState();
     }
   }, 4500);
 }
-// Any real user gesture on the stage: remember it and make sure YouTube has sound.
+
+function onLinkFrameLoad() {
+  if (!ytIsLive()) return;
+  const listen = () => {
+    try {
+      linkFrame.contentWindow?.postMessage(JSON.stringify({ event: 'listening', id: 'vis', channel: 'widget' }), '*');
+    } catch { /* ignore */ }
+  };
+  listen();
+  ytTimers.forEach(clearTimeout);
+  ytTimers = [700, 1800].map((ms) => setTimeout(() => {
+    listen();
+    if (!ytIsLive()) return;
+    if (!ytFallbackMuted || state.stageAudioUnlocked) {
+      if (!ytUserMuted) ytUnmute();
+      if (ytPlayerState !== 1 && ytPlayerState !== 3 && ytPlayerState !== 0) {
+        ytCommand('playVideo');
+      }
+      broadcastState();
+    }
+  }, ms));
+}
+linkFrame.addEventListener('load', onLinkFrameLoad);
+
 function onStageGesture() {
   if (!gestureRemembered) {
     gestureRemembered = true;
@@ -372,14 +443,15 @@ function onStageGesture() {
   if (ytIsLive() && !ytUserMuted && (state.visual.ytMuted || ytFallbackMuted)) {
     ytUnmute();
     broadcastState();
-    // If the gesture left the video paused/not started (e.g. a click on the player toggles pause), start it.
     setTimeout(() => {
       if (ytIsLive() && ytPlayerState !== 1 && ytPlayerState !== 3 && ytPlayerState !== 0) ytCommand('playVideo');
     }, 600);
   }
+  if (bgmSourceType === 'youtube' && state.audio.playing && bgmYtFallbackMuted) {
+    bgmYtUnmuteAndPlay();
+  }
 }
-// A click inside the YouTube iframe never reaches this document, but it moves focus into the frame and
-// grants user activation to this page as well: treat that as a gesture.
+
 window.addEventListener('blur', () => {
   setTimeout(() => {
     if (document.activeElement === linkFrame && ytIsLive()) onStageGesture();
@@ -388,21 +460,8 @@ window.addEventListener('blur', () => {
 document.addEventListener('pointerdown', onStageGesture, { capture: true, passive: true });
 document.addEventListener('keydown', onStageGesture, { capture: true, passive: true });
 
-// --- Links (YouTube / web pages) ---
-function hideLinkLayer() {
-  clearTimeout(linkClearTimer);
-  linkClearTimer = null;
-  if (!linkLayer.classList.contains('visible') && !currentLinkUrl) return;
-  linkLayer.classList.remove('visible');
-  linkFallback.classList.add('hidden');
-  linkOpenExternal.classList.add('hidden');
-  currentLinkUrl = null;
-  ytReset();
-  linkFrame.src = 'about:blank';
-}
-
+// --- Links (YouTube / Google Slides / web pages) ---
 function openExternalWindow(url) {
-  // Note: 'noopener' makes window.open return null even on success, so detach manually.
   const w = window.open(url, '_blank');
   if (w) {
     try { w.opener = null; } catch {}
@@ -410,28 +469,32 @@ function openExternalWindow(url) {
   return Boolean(w);
 }
 
-function showLink(msg) {
+function showLink(msg, preclassifiedInfo = null) {
   const url = String(msg.url || '');
   if (!/^https?:\/\//i.test(url)) return false;
-  duckBackgroundMusic();
-  // Immediately stop EVERY active visual layer (including any playing MP4 or previous YouTube)
-  stopAllVisuals(null);
-  const info = classifyUrl(url);
+  const info = preclassifiedInfo || classifyUrl(url);
+
+  // Duck background music for YouTube (video/audio links), keep music flowing over Google Slides!
+  if (info.kind === 'youtube' || info.kind === 'video') {
+    duckBackgroundMusic();
+  }
+
+  // Stop non-link visual layers without putting about:blank into linkFrame right before navigation
+  stopAllVisuals('link');
+  ytReset();
   currentLinkUrl = url;
   linkFallback.classList.add('hidden');
   linkOpenExternal.classList.add('hidden');
   let note = '';
 
   if (info.kind === 'youtube') {
-    // Try to start WITH sound; a watchdog falls back to muted autoplay if the browser blocks it.
     ytBegin(info, url);
-    linkLayer.classList.add('visible');
   } else if (info.kind === 'slides' && info.embedUrl) {
-    linkFrame.src = info.embedUrl;
     linkLayer.classList.add('visible');
+    const frame = replaceLinkFrame();
+    frame.src = info.embedUrl;
     linkOpenExternal.classList.remove('hidden');
   } else if (msg.mode === 'window' || isFrameBlockedHost(url)) {
-    // Page refuses to be embedded: open in a separate window, or ask for one click (popup blockers).
     linkFrame.src = 'about:blank';
     linkLayer.classList.add('visible');
     if (openExternalWindow(url)) {
@@ -443,8 +506,9 @@ function showLink(msg) {
       note = 'fallback';
     }
   } else {
-    linkFrame.src = url;
     linkLayer.classList.add('visible');
+    const frame = replaceLinkFrame();
+    frame.src = url;
     linkOpenExternal.classList.remove('hidden');
   }
 
@@ -481,7 +545,6 @@ function setQrCollapsed(collapsed) {
   clearTimeout(qrCollapseTimer);
   qrOverlay.classList.toggle('collapsed', collapsed);
   if (!collapsed && state.remoteCount > 0) {
-    // Re-expanded by hand while paired: tuck it away again after a while.
     qrCollapseTimer = setTimeout(() => setQrCollapsed(true), 20000);
   }
 }
@@ -493,7 +556,12 @@ qrCard.addEventListener('click', () => {
   if (state.remoteCount > 0) setQrCollapsed(true);
 });
 
-function clearVisualToBackground() {
+function wasVisualVideoLike(vis) {
+  return vis?.type === 'video' || (vis?.type === 'link' && vis?.linkKind === 'youtube');
+}
+
+function clearVisualToBackground({ resumeDuckedAudio = false } = {}) {
+  const prevWasVideo = wasVisualVideoLike(state.visual);
   stopAllVisuals(null);
   state.visual = {
     type: 'idle',
@@ -508,14 +576,14 @@ function clearVisualToBackground() {
     muted: false,
     volume: 1,
   };
-  broadcastState();
+  if ((resumeDuckedAudio || prevWasVideo) && (state.audio.pausedByVideo || duckingForVideo)) {
+    resumeDuckedBackgroundMusic();
+  } else {
+    broadcastState();
+  }
 }
 
-// --- Smooth Video Playback ---
-function hideVideoLayer() {
-  stopAllVisuals('visual');
-}
-
+// --- Smooth Video Playback (Local Blobs + Direct MP4/WebM Links) ---
 async function startVideoAsset(assetId) {
   const url = await getObjectUrl(assetId);
   if (!url) return;
@@ -525,29 +593,61 @@ async function startVideoAsset(assetId) {
 async function startVideoSource(key, url) {
   duckBackgroundMusic();
   stopAllVisuals('video');
+  const token = ++videoPlayToken;
 
-  if (currentVideoAssetId !== key) {
+  // Reveal videoLayer IMMEDIATELY before loading/playing so Chromium attaches video frames right away
+  // (fixes the black-screen-with-audio bug when playing a video link!)
+  videoLayer.classList.add('visible');
+
+  if (currentVideoAssetId !== key || stageVideo.src !== url) {
     currentVideoAssetId = key;
+    stageVideo.pause();
     stageVideo.src = url;
     stageVideo.currentTime = 0;
     stageVideo.load();
   }
-  stageVideo.volume = state.visual.volume;
-  stageVideo.muted = state.visual.muted;
+  stageVideo.volume = state.visual.volume ?? 1;
+  stageVideo.muted = Boolean(state.visual.muted);
+  broadcastState();
 
   try {
     await stageVideo.play();
+    if (token !== videoPlayToken) return;
     state.visual.playing = true;
     videoLayer.classList.add('visible');
-  } catch {
-    // Fallback to muted if browser blocked autoplay before user clicked Stage
+  } catch (err) {
+    if (token !== videoPlayToken) return;
+    if (err?.name === 'AbortError') return;
+    // Fallback to muted if browser blocked autoplay-with-sound before first Stage click
     stageVideo.muted = true;
     state.visual.muted = true;
-    stageVideo.play().catch(() => {});
+    try {
+      await stageVideo.play();
+      if (token !== videoPlayToken) return;
+      state.visual.playing = !stageVideo.paused;
+    } catch {
+      state.visual.playing = !stageVideo.paused;
+    }
     videoLayer.classList.add('visible');
   }
   broadcastState();
 }
+
+stageVideo.addEventListener('loadeddata', () => {
+  if (state.visual.type === 'video') {
+    videoLayer.classList.add('visible');
+  }
+});
+
+stageVideo.addEventListener('playing', () => {
+  if (state.visual.type === 'video') {
+    videoLayer.classList.add('visible');
+    if (!state.visual.playing) {
+      state.visual.playing = true;
+      broadcastState();
+    }
+  }
+});
 
 let lastVideoProg = 0;
 stageVideo.addEventListener('timeupdate', () => {
@@ -567,72 +667,230 @@ stageVideo.addEventListener('timeupdate', () => {
 
 stageVideo.addEventListener('ended', () => {
   if (state.visual.type !== 'video') return;
-  clearVisualToBackground();
+  clearVisualToBackground({ resumeDuckedAudio: true });
 });
 
-// --- Independent Background Audio Engine ---
-function cancelAudioFade() {
-  duckingForVideo = false;
-  if (fadeOutAnimFrame) {
-    clearInterval(fadeOutAnimFrame);
-    fadeOutAnimFrame = null;
+// ============================================================================
+// INDEPENDENT BACKGROUND AUDIO ENGINE (Local File + Audio-Only YouTube)
+// ============================================================================
+const VIDEO_DUCK_MS = 1800;  // smooth fade-out when a video/YouTube visual starts
+const RESUME_FADE_MS = 1800; // smooth reverse fade-in when video ends and music resumes
+
+function hasLoadedBgm() {
+  return (bgmSourceType === 'file' && Boolean(currentAudioAssetId)) ||
+         (bgmSourceType === 'youtube' && Boolean(currentAudioYtUrl));
+}
+
+function bgmYtCommand(func, args = '') {
+  try {
+    bgYtFrame.contentWindow?.postMessage(JSON.stringify({ event: 'command', func, args }), '*');
+  } catch { /* ignore */ }
+}
+
+function bgmYtReset() {
+  clearTimeout(bgmYtWatchdog);
+  bgmYtWatchdog = null;
+  bgmYtTimers.forEach(clearTimeout);
+  bgmYtTimers = [];
+  bgmYtPlayerState = null;
+  bgmYtFallbackMuted = false;
+  bgmYtLoaded = false;
+  if (bgYtFrame.src && bgYtFrame.src !== 'about:blank') {
+    bgYtFrame.src = 'about:blank';
   }
 }
 
-const VIDEO_DUCK_MS = 1800;  // gentle fade when a video/link starts
-const RESUME_FADE_MS = 1200; // gentle fade-in when the user resumes music after a video
+function bgmYtUnmuteAndPlay() {
+  bgmYtFallbackMuted = false;
+  bgmYtCommand('unMute');
+  bgmYtCommand('setVolume', [Math.round(currentBgmLevel * 100)]);
+  bgmYtCommand('playVideo');
+}
 
-// Ramp bgAudio volume linearly from -> to; calls done() when finished (or never if cancelled).
-// Uses a timer (not requestAnimationFrame) so the fade still completes when a popup window covers the
-// stage and the browser throttles/pauses animation frames.
+function bgmYtStart(url, initialVolume01 = state.audio.volume) {
+  const info = classifyUrl(url);
+  if (info.kind !== 'youtube') return false;
+  bgmYtReset();
+  currentBgmLevel = Math.max(0, Math.min(1, initialVolume01));
+  const frame = replaceBgYtFrame();
+  frame.src = youtubeEmbedUrl(info, { muted: false });
+  bgmYtLoaded = true;
+
+  bgmYtWatchdog = setTimeout(() => {
+    if (bgmSourceType !== 'youtube' || currentAudioYtUrl !== url || !state.audio.playing) return;
+    if (bgmYtPlayerState !== 1 && bgmYtPlayerState !== 3) {
+      bgmYtFallbackMuted = true;
+      bgmYtPlayerState = null;
+      const mutedFrame = replaceBgYtFrame();
+      mutedFrame.src = youtubeEmbedUrl(info, { muted: true });
+      bgmYtLoaded = true;
+    }
+  }, 4500);
+  return true;
+}
+
+function onBgYtFrameLoad() {
+  if (bgmSourceType !== 'youtube' || !bgmYtLoaded) return;
+  const listen = () => {
+    try {
+      bgYtFrame.contentWindow?.postMessage(JSON.stringify({ event: 'listening', id: 'bgm', channel: 'widget' }), '*');
+    } catch { /* ignore */ }
+  };
+  listen();
+  bgmYtTimers.forEach(clearTimeout);
+  bgmYtTimers = [700, 1700].map((ms) => setTimeout(() => {
+    listen();
+    if (bgmSourceType !== 'youtube' || !bgmYtLoaded) return;
+    bgmYtCommand('setVolume', [Math.round(currentBgmLevel * 100)]);
+    if (state.audio.playing) {
+      if (!bgmYtFallbackMuted || state.stageAudioUnlocked) {
+        bgmYtCommand('unMute');
+      }
+      if (bgmYtPlayerState !== 1 && bgmYtPlayerState !== 3) {
+        bgmYtCommand('playVideo');
+      }
+    } else {
+      bgmYtCommand('pauseVideo');
+    }
+  }, ms));
+}
+bgYtFrame.addEventListener('load', onBgYtFrameLoad);
+
+function bgmApplyLevel(level01) {
+  const clamped = Math.max(0, Math.min(1, Number(level01) || 0));
+  currentBgmLevel = clamped;
+  if (bgmSourceType === 'file') {
+    bgAudio.volume = clamped;
+  } else if (bgmSourceType === 'youtube' && bgmYtLoaded) {
+    const pct = Math.round(clamped * 100);
+    if (pct > 0 && !bgmYtFallbackMuted) bgmYtCommand('unMute');
+    bgmYtCommand('setVolume', [pct]);
+  }
+}
+
+function bgmPlayNow(startVol = state.audio.volume) {
+  bgmApplyLevel(startVol);
+  if (bgmSourceType === 'file') {
+    bgAudio.loop = state.audio.loop;
+    bgAudio.play().catch(() => {});
+  } else if (bgmSourceType === 'youtube') {
+    if (!bgmYtLoaded && currentAudioYtUrl) {
+      bgmYtStart(currentAudioYtUrl, startVol);
+    } else {
+      if (!bgmYtFallbackMuted) bgmYtCommand('unMute');
+      bgmYtCommand('setVolume', [Math.round(startVol * 100)]);
+      bgmYtCommand('playVideo');
+    }
+  }
+}
+
+function bgmPauseNow() {
+  if (bgmSourceType === 'file') {
+    bgAudio.pause();
+  } else if (bgmSourceType === 'youtube' && bgmYtLoaded) {
+    bgmYtCommand('pauseVideo');
+  }
+}
+
+function bgmSeekZeroNow() {
+  if (bgmSourceType === 'file') {
+    bgAudio.currentTime = 0;
+  } else if (bgmSourceType === 'youtube' && bgmYtLoaded) {
+    bgmYtCommand('seekTo', [0, true]);
+  }
+}
+
+function cancelAudioFade() {
+  duckingForVideo = false;
+  if (fadeTimer) {
+    clearInterval(fadeTimer);
+    fadeTimer = null;
+  }
+}
+
 function rampAudioVolume(from, to, durationMs, done) {
   cancelAudioFade();
   const startTime = performance.now();
   const tick = () => {
     const t = Math.min(1, (performance.now() - startTime) / durationMs);
-    bgAudio.volume = Math.max(0, Math.min(1, from + (to - from) * t));
+    const nextLevel = Math.max(0, Math.min(1, from + (to - from) * t));
+    bgmApplyLevel(nextLevel);
     if (t >= 1) {
-      clearInterval(fadeOutAnimFrame);
-      fadeOutAnimFrame = null;
+      clearInterval(fadeTimer);
+      fadeTimer = null;
       done?.();
     }
   };
-  fadeOutAnimFrame = setInterval(tick, 40);
+  fadeTimer = setInterval(tick, 50);
 }
 
-// keepPosition=false: classic manual "fade" (stop and rewind).
-// keepPosition=true: pause where it is so the user can resume with the play button.
+// keepPosition=false: manual fade-out (stop and rewind).
+// keepPosition=true: video-triggered duck (pause in place so it auto-fades back in when video ends).
 function startAudioFadeOut(durationMs = 3000, keepPosition = false) {
   state.audio.fadingOut = true;
+  state.audio.fadingIn = false;
+  if (keepPosition) {
+    state.audio.pausedByVideo = true;
+  }
   broadcastState();
-  rampAudioVolume(bgAudio.volume, 0, durationMs, () => {
+  const startLevel = bgmSourceType === 'file' ? bgAudio.volume : currentBgmLevel;
+  rampAudioVolume(startLevel, 0, durationMs, () => {
     duckingForVideo = false;
-    bgAudio.pause();
+    bgmPauseNow();
     if (keepPosition) {
-      bgAudio.volume = state.audio.volume; // restore slider level for the next resume
+      bgmApplyLevel(state.audio.volume); // restore target slider level for next resume
       state.audio.pausedByVideo = true;
     } else {
-      bgAudio.currentTime = 0;
+      bgmSeekZeroNow();
+      bgmApplyLevel(state.audio.volume);
       state.audio.currentTime = 0;
+      state.audio.pausedByVideo = false;
     }
     state.audio.playing = false;
     state.audio.fadingOut = false;
+    state.audio.fadingIn = false;
     broadcastState();
   });
-  duckingForVideo = keepPosition; // after rampAudioVolume (which clears it via cancelAudioFade)
+  duckingForVideo = keepPosition; // set after rampAudioVolume (which calls cancelAudioFade)
 }
 
-// Called whenever a link or a video starts on the stage: background music fades out and pauses.
+// Called whenever a video or YouTube visual starts on stage: background music gently fades out & pauses.
 function duckBackgroundMusic() {
-  if (!currentAudioAssetId || state.audio.fadingOut) return;
-  if (!state.audio.playing || bgAudio.paused) return;
+  if (!hasLoadedBgm()) return;
+  if (duckingForVideo) return; // already ducking for video
+  if (!state.audio.playing) return;
   startAudioFadeOut(VIDEO_DUCK_MS, true);
+}
+
+// Reverse of fade-out: when the video ends, smoothly fade background music BACK IN!
+function resumeDuckedBackgroundMusic() {
+  if (!hasLoadedBgm()) {
+    state.audio.pausedByVideo = false;
+    broadcastState();
+    return;
+  }
+  const wasMidDuck = duckingForVideo;
+  const startLevel = wasMidDuck ? currentBgmLevel : 0;
+  cancelAudioFade();
+  state.audio.fadingOut = false;
+  state.audio.fadingIn = true;
+  state.audio.pausedByVideo = false;
+  state.audio.playing = true;
+
+  bgmPlayNow(startLevel);
+  broadcastState();
+
+  const targetLevel = Math.max(0.02, state.audio.volume);
+  rampAudioVolume(startLevel, targetLevel, RESUME_FADE_MS, () => {
+    state.audio.fadingIn = false;
+    broadcastState();
+  });
 }
 
 let lastAudioProg = 0;
 bgAudio.addEventListener('timeupdate', () => {
   const now = Date.now();
-  if (now - lastAudioProg < 450 || !currentAudioAssetId) return;
+  if (now - lastAudioProg < 450 || bgmSourceType !== 'file' || !currentAudioAssetId) return;
   lastAudioProg = now;
   state.audio.currentTime = bgAudio.currentTime || 0;
   state.audio.duration = bgAudio.duration || 0;
@@ -646,9 +904,10 @@ bgAudio.addEventListener('timeupdate', () => {
 });
 
 bgAudio.addEventListener('ended', () => {
-  if (!bgAudio.loop) {
+  if (bgmSourceType === 'file' && !bgAudio.loop) {
     state.audio.playing = false;
     state.audio.fadingOut = false;
+    state.audio.fadingIn = false;
     state.audio.currentTime = 0;
     broadcastState();
   }
@@ -658,20 +917,37 @@ bgAudio.addEventListener('ended', () => {
 const linksStore = loadStageLinks();
 
 async function openLink(msg) {
-  if (!showLink(msg)) return;
-  if (state.visual.linkKind === 'video') {
-    // Direct video file: reuse the native video element (controls on the phone keep working).
-    linkLayer.classList.remove('visible');
-    state.visual.type = 'video';
-    state.visual.playing = true;
-    await startVideoSource(`url:${msg.url}`, msg.url);
-  } else {
-    broadcastState();
+  const url = String(msg.url || '');
+  if (!/^https?:\/\//i.test(url)) return;
+  const info = classifyUrl(url);
+
+  if (info.kind === 'video') {
+    // Direct video URL (MP4/WebM/MOV): NEVER touch linkFrame/linkLayer — go straight to <video>!
+    state.visual = {
+      type: 'video',
+      itemId: msg.itemId || null,
+      title: msg.title || url,
+      assetId: null,
+      url,
+      linkKind: 'video',
+      linkNote: '',
+      slideIndex: 0,
+      slideCount: 0,
+      playing: true,
+      currentTime: 0,
+      duration: 0,
+      muted: false,
+      volume: 1,
+    };
+    await startVideoSource(`url:${url}`, url);
+    return;
   }
+
+  if (!showLink(msg, info)) return;
+  broadcastState();
 }
 
 function applyLinksOpAndBroadcast(op) {
-  // Always answer with the current list (even when nothing changed) so the phone never waits in vain.
   if (applyLinksOp(linksStore, op)) {
     saveStageLinks(linksStore);
     linksPanel.render();
@@ -703,7 +979,6 @@ linksCloseBtn.addEventListener('click', () => setLinksDrawer(false));
 // --- Default / custom background (persisted on the stage) ---
 function persistStageBackground() {
   try {
-    // 'default' marks an explicit choice of the built-in background, so a reconnecting phone does not override it.
     localStorage.setItem(BG_STORAGE_KEY, state.masterBackgroundAssetId || 'default');
     state.bgLocked = true;
   } catch {
@@ -734,41 +1009,70 @@ stageBgReset.addEventListener('click', async () => {
   broadcastState();
 });
 
-// --- YouTube: return to the background when the video ends ---
-linkFrame.addEventListener('load', () => {
-  if (!ytIsLive()) return;
-  const listen = () => {
-    try {
-      linkFrame.contentWindow?.postMessage(JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }), '*');
-    } catch { /* ignore */ }
-  };
-  listen();
-  // Ensure sound + full volume once the player is up (skipped in muted fallback until a gesture).
-  ytTimers.forEach(clearTimeout);
-  ytTimers = [900, 2200].map((ms) => setTimeout(() => {
-    listen();
-    if (ytIsLive() && (!ytFallbackMuted || state.stageAudioUnlocked)) {
-      ytUnmute();
-      broadcastState();
+// --- YouTube IFrame API message router (Visual YouTube vs. Audio-Only Background YouTube) ---
+function handleBgmYoutubeMessage(data) {
+  if (bgmSourceType !== 'youtube' || !bgmYtLoaded) return;
+  const info = data?.info;
+  let ps = null;
+  if (data?.event === 'onStateChange' && typeof info === 'number') ps = info;
+  else if (data?.event === 'infoDelivery' && typeof info?.playerState === 'number') ps = info.playerState;
+
+  if (ps !== null) {
+    bgmYtPlayerState = ps;
+    if (ps === 1) {
+      clearTimeout(bgmYtWatchdog);
+      if (state.audio.playing && !state.audio.fadingOut && !state.audio.fadingIn) {
+        bgmYtCommand('setVolume', [Math.round(currentBgmLevel * 100)]);
+      }
+    } else if (ps === 0) {
+      // Ended! Loop seamlessly if loop is enabled.
+      if (state.audio.loop && state.audio.playing) {
+        bgmYtCommand('seekTo', [0, true]);
+        bgmYtCommand('playVideo');
+      } else {
+        state.audio.playing = false;
+        state.audio.fadingOut = false;
+        state.audio.fadingIn = false;
+        state.audio.currentTime = 0;
+        broadcastState();
+      }
     }
-  }, ms));
-});
-window.addEventListener('message', (ev) => {
-  let originHost = '';
-  try { originHost = new URL(ev.origin).hostname; } catch { return; }
-  if (!/(^|\.)youtube(-nocookie)?\.com$/.test(originHost)) return;
-  let data = ev.data;
-  if (typeof data === 'string') {
-    try { data = JSON.parse(data); } catch { return; }
   }
+
+  if (data?.event === 'infoDelivery' && info && typeof info === 'object') {
+    let prog = false;
+    if (typeof info.currentTime === 'number' && Number.isFinite(info.currentTime)) {
+      state.audio.currentTime = info.currentTime;
+      prog = true;
+    }
+    if (typeof info.duration === 'number' && Number.isFinite(info.duration) && info.duration > 0) {
+      state.audio.duration = info.duration;
+      prog = true;
+    }
+    if (prog) {
+      const now = Date.now();
+      if (now - lastAudioProg >= 450) {
+        lastAudioProg = now;
+        host?.broadcast({
+          type: 'stage:audio-progress',
+          currentTime: state.audio.currentTime,
+          duration: state.audio.duration,
+          playing: state.audio.playing,
+        });
+      }
+    }
+  }
+}
+
+function handleVisualYoutubeMessage(data) {
   const ended = data?.event === 'onStateChange' && data.info === 0;
   const infoEnded = data?.event === 'infoDelivery' && data.info?.playerState === 0;
   if ((ended || infoEnded) && ytIsLive()) {
-    clearVisualToBackground();
+    clearVisualToBackground({ resumeDuckedAudio: true });
     return;
   }
   if (!ytIsLive()) return;
-  // Track player state / playback progress / mute / volume so the phone gets full video controls.
+
   let changed = false;
   let progressChanged = false;
   const info = data?.info;
@@ -809,7 +1113,6 @@ window.addEventListener('message', (ev) => {
   }
   if (ytPlayerState === 1) {
     clearTimeout(ytWatchdog);
-    // Playing but muted although the stage has had a gesture: unmute (a few tries only).
     if (state.visual.ytMuted && !ytUserMuted && (state.stageAudioUnlocked || gestureRemembered) && ytAutoUnmuteTries < 3) {
       ytAutoUnmuteTries += 1;
       ytUnmute();
@@ -824,6 +1127,25 @@ window.addEventListener('message', (ev) => {
     });
   }
   if (changed) broadcastState();
+}
+
+window.addEventListener('message', (ev) => {
+  let originHost = '';
+  try { originHost = new URL(ev.origin).hostname; } catch { return; }
+  if (!/(^|\.)youtube(-nocookie)?\.com$/.test(originHost)) return;
+  let data = ev.data;
+  if (typeof data === 'string') {
+    try { data = JSON.parse(data); } catch { return; }
+  }
+  if (ev.source && ev.source === bgYtFrame.contentWindow) {
+    handleBgmYoutubeMessage(data);
+  } else if (ev.source && ev.source === linkFrame.contentWindow) {
+    handleVisualYoutubeMessage(data);
+  } else if (data?.id === 'bgm') {
+    handleBgmYoutubeMessage(data);
+  } else {
+    handleVisualYoutubeMessage(data);
+  }
 });
 
 // --- Handle Incoming Commands from Mobile Remote ---
@@ -931,19 +1253,25 @@ async function handleCommand(msg, conn) {
     case 'remote:reset-all': {
       stopAllVisuals(null);
       cancelAudioFade();
+      bgmYtReset();
       bgAudio.pause();
       bgAudio.removeAttribute('src');
+      bgmSourceType = null;
       currentAudioAssetId = null;
+      currentAudioYtUrl = null;
       state.audio = {
         itemId: null,
         title: '',
+        sourceType: null,
         assetId: null,
+        url: null,
         playing: false,
         volume: 0.75,
         loop: true,
         currentTime: 0,
         duration: 0,
         fadingOut: false,
+        fadingIn: false,
         pausedByVideo: false,
       };
       state.visual = {
@@ -974,6 +1302,7 @@ async function handleCommand(msg, conn) {
 
     case 'remote:video-control': {
       if (state.visual.type !== 'video') break;
+      videoLayer.classList.add('visible');
       if (msg.action === 'play') {
         stageVideo.play().catch(() => {});
         state.visual.playing = true;
@@ -1005,62 +1334,113 @@ async function handleCommand(msg, conn) {
     }
 
     case 'remote:audio-control': {
-      if (msg.action === 'play-track') {
+      if (msg.action === 'load-track' || msg.action === 'play-track') {
+        const shouldAutoPlay = msg.action === 'play-track';
         cancelAudioFade();
+        bgmYtReset();
+        currentAudioYtUrl = null;
         state.audio.pausedByVideo = false;
+        state.audio.fadingOut = false;
+        state.audio.fadingIn = false;
+
         const url = await getObjectUrl(msg.assetId);
         if (!url) break;
+        bgmSourceType = 'file';
         currentAudioAssetId = msg.assetId;
+        state.audio.sourceType = 'file';
         state.audio.itemId = msg.itemId;
-        state.audio.title = msg.title || 'רצועת שמע';
+        state.audio.title = msg.title || 'מוזיקת רקע';
         state.audio.assetId = msg.assetId;
-        state.audio.fadingOut = false;
+        state.audio.url = null;
         bgAudio.src = url;
         bgAudio.loop = state.audio.loop;
-        bgAudio.volume = state.audio.volume;
+        bgmApplyLevel(state.audio.volume);
         bgAudio.currentTime = 0;
-        bgAudio.play().catch(() => {});
-        state.audio.playing = true;
-      } else if (msg.action === 'toggle' && currentAudioAssetId) {
-        const wasDucked = state.audio.pausedByVideo;
-        cancelAudioFade();
-        state.audio.fadingOut = false;
-        state.audio.pausedByVideo = false;
-        if (bgAudio.paused) {
+        state.audio.currentTime = 0;
+        if (shouldAutoPlay) {
+          bgAudio.play().catch(() => {});
           state.audio.playing = true;
-          if (wasDucked) {
-            bgAudio.volume = 0;
-            bgAudio.play().catch(() => {});
-            rampAudioVolume(0, state.audio.volume, RESUME_FADE_MS);
-          } else {
-            bgAudio.volume = state.audio.volume;
-            bgAudio.play().catch(() => {});
-          }
         } else {
           bgAudio.pause();
+          state.audio.playing = false;
+        }
+      } else if (msg.action === 'load-youtube' || msg.action === 'play-youtube') {
+        const ytUrl = String(msg.url || '');
+        if (classifyUrl(ytUrl).kind !== 'youtube') break;
+        const shouldAutoPlay = msg.action === 'play-youtube';
+        cancelAudioFade();
+        bgAudio.pause();
+        bgAudio.removeAttribute('src');
+        currentAudioAssetId = null;
+        state.audio.pausedByVideo = false;
+        state.audio.fadingOut = false;
+        state.audio.fadingIn = false;
+
+        bgmSourceType = 'youtube';
+        currentAudioYtUrl = ytUrl;
+        state.audio.sourceType = 'youtube';
+        state.audio.itemId = msg.itemId || null;
+        state.audio.title = msg.title || 'מוזיקת רקע (YouTube)';
+        state.audio.assetId = null;
+        state.audio.url = ytUrl;
+        state.audio.currentTime = 0;
+        state.audio.duration = 0;
+        if (shouldAutoPlay) {
+          state.audio.playing = true;
+          bgmYtStart(ytUrl, state.audio.volume);
+        } else {
+          bgmYtReset();
+          state.audio.playing = false;
+        }
+      } else if (msg.action === 'toggle' && hasLoadedBgm()) {
+        const wasDucked = state.audio.pausedByVideo || duckingForVideo;
+        const isCurrentlyPlaying = state.audio.playing && !state.audio.fadingOut;
+        cancelAudioFade();
+        state.audio.fadingOut = false;
+        state.audio.fadingIn = false;
+        state.audio.pausedByVideo = false;
+
+        if (!isCurrentlyPlaying) {
+          state.audio.playing = true;
+          if (wasDucked) {
+            state.audio.fadingIn = true;
+            bgmPlayNow(0);
+            broadcastState();
+            rampAudioVolume(0, state.audio.volume, RESUME_FADE_MS, () => {
+              state.audio.fadingIn = false;
+              broadcastState();
+            });
+            return;
+          }
+          bgmPlayNow(state.audio.volume);
+        } else {
+          bgmPauseNow();
           state.audio.playing = false;
         }
       } else if (msg.action === 'stop') {
         cancelAudioFade();
         state.audio.pausedByVideo = false;
-        bgAudio.pause();
-        bgAudio.currentTime = 0;
+        bgmPauseNow();
+        bgmSeekZeroNow();
+        if (bgmSourceType === 'youtube') bgmYtReset();
         state.audio.playing = false;
         state.audio.fadingOut = false;
+        state.audio.fadingIn = false;
         state.audio.currentTime = 0;
       } else if (msg.action === 'fade-out' && state.audio.playing) {
         state.audio.pausedByVideo = false;
         cancelAudioFade();
-        startAudioFadeOut(3000);
+        startAudioFadeOut(3000, false);
         return;
       } else if (msg.action === 'volume' && Number.isFinite(Number(msg.value))) {
         state.audio.volume = Math.max(0, Math.min(1, Number(msg.value)));
         if (duckingForVideo) {
-          // Video-triggered fade in progress: remember the level, restored on resume; don't cancel the fade.
+          // Video duck fade in progress: remember target level for automatic fade-in on video end
         } else {
           cancelAudioFade();
           state.audio.fadingOut = false;
-          bgAudio.volume = state.audio.volume;
+          state.audio.fadingIn = false;
+          bgmApplyLevel(state.audio.volume);
         }
       } else if (msg.action === 'loop') {
         state.audio.loop = !state.audio.loop;
@@ -1128,7 +1508,6 @@ async function init() {
     onAssetReceived: async (assetId, blob) => {
       await putBlob(assetId, blob);
       cachedAssetIds.add(assetId);
-      // Warm-decode images/slides in memory immediately for zero-flicker transitions
       if (blob.type.startsWith('image/')) {
         const objUrl = await getObjectUrl(assetId);
         if (objUrl) decodeImageUrl(objUrl);

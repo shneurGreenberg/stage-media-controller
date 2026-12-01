@@ -1,14 +1,15 @@
 /**
- * Long-Press Floating Drag-to-Reorder Controller.
- * - Hold still on any tile for ~340ms -> lifts the tile into a smooth floating card with glow
- *   and smoothly shifts neighboring tiles out of the way as you drag vertically!
- * - Zero visible dots or reorder mode toggle needed.
- * - Moving > 9px before hold finishes cancels long-press immediately so vertical scrolling
- *   and horizontal swipe-to-delete remain 100% native and jitter-free.
+ * Conflict-Free Long-Press Floating Drag-to-Reorder Controller (Mobile Touch + Desktop Mouse).
+ * - Touch uses explicit non-passive `touchmove` locking AFTER long-press activates so native scrolling
+ *   NEVER steals/cancels an active reorder drag, while normal vertical scroll & horizontal swipe remain
+ *   100% native whenever the finger moves before the hold completes.
+ * - Cancels hold immediately if the scroll container moves even 2px during the hold window.
+ * - Smooth edge auto-scrolling when dragging near the top or bottom of the list viewport.
  */
 
-export const LONG_PRESS_MS = 340;
-export const MOVE_CANCEL_PX = 9;
+export const LONG_PRESS_MS = 380;
+export const HOLD_PREVIEW_MS = 160;
+export const MOVE_CANCEL_PX = 8;
 
 /**
  * Pure helper to compute target drop index given drag center Y and sorted item midpoints.
@@ -37,37 +38,111 @@ export function computeSiblingShift(index, fromIdx, toIdx, draggedHeightWithGap)
   return 0;
 }
 
-export function attachLongPressDrag(listContainer, itemEl, index, { onDragStart, onReorder }) {
+export function attachLongPressDrag(listContainer, itemEl, index, { scrollContainer = null, onDragStart, onReorder }) {
   let holdTimer = null;
+  let previewTimer = null;
   let active = false;
-  let pointerId = null;
+  let mode = null; // 'touch' | 'mouse' | null
+  let activeTouchId = null;
+  let activePointerId = null;
   let startX = 0;
   let startY = 0;
+  let lastClientY = 0;
+  let startScrollTop = 0;
   let ghostEl = null;
   let initialRect = null;
   let rows = [];
   let rowRects = [];
   let shiftAmount = 0;
   let currentToIndex = index;
+  let autoScrollRaf = null;
+
+  const scroller = scrollContainer || listContainer.closest?.('.main-content') || null;
+
+  function measureRows() {
+    rows = Array.from(listContainer.querySelectorAll('.swipe-item'));
+    rowRects = rows.map((r) => {
+      const rect = r.getBoundingClientRect();
+      return { top: rect.top, height: rect.height };
+    });
+  }
 
   function cancelHold() {
     if (holdTimer) {
       clearTimeout(holdTimer);
       holdTimer = null;
     }
+    if (previewTimer) {
+      clearTimeout(previewTimer);
+      previewTimer = null;
+    }
+    itemEl.classList.remove('is-holding');
+  }
+
+  function stopAutoScroll() {
+    if (autoScrollRaf) {
+      cancelAnimationFrame(autoScrollRaf);
+      autoScrollRaf = null;
+    }
+  }
+
+  function updateDragAtY(clientY) {
+    lastClientY = clientY;
+    const dy = clientY - startY;
+    if (ghostEl) {
+      ghostEl.style.transform = `translate3d(0, ${dy}px, 0) scale(1.035)`;
+    }
+
+    const dragCenterY = initialRect.top + initialRect.height / 2 + dy;
+    const nextIdx = computeDropIndex(dragCenterY, rowRects, index);
+    if (nextIdx !== currentToIndex) {
+      currentToIndex = nextIdx;
+      updateShifts(currentToIndex);
+      try { navigator.vibrate?.(10); } catch {}
+    }
+  }
+
+  function stepAutoScroll() {
+    if (!active || !scroller) {
+      autoScrollRaf = null;
+      return;
+    }
+    const sRect = scroller.getBoundingClientRect();
+    const edge = 56;
+    let delta = 0;
+    if (lastClientY < sRect.top + edge) {
+      delta = -Math.ceil(((sRect.top + edge - lastClientY) / edge) * 9);
+    } else if (lastClientY > sRect.bottom - edge) {
+      delta = Math.ceil(((lastClientY - (sRect.bottom - edge)) / edge) * 9);
+    }
+    if (delta !== 0) {
+      const prev = scroller.scrollTop;
+      scroller.scrollTop = prev + delta;
+      if (scroller.scrollTop !== prev) {
+        measureRows();
+        updateDragAtY(lastClientY);
+      }
+    }
+    autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+  }
+
+  function onScrollerScroll() {
+    if (!active && (holdTimer || previewTimer)) {
+      const curTop = scroller?.scrollTop || 0;
+      if (Math.abs(curTop - startScrollTop) > 2) {
+        cancelHold();
+        detachPendingListeners();
+      }
+    }
   }
 
   function startFloatingDrag() {
     active = true;
-    holdTimer = null;
+    cancelHold();
     onDragStart?.();
-    try { navigator.vibrate?.(24); } catch {}
+    try { navigator.vibrate?.(22); } catch {}
 
-    rows = Array.from(listContainer.querySelectorAll('.swipe-item'));
-    rowRects = rows.map((r) => {
-      const rect = r.getBoundingClientRect();
-      return { top: rect.top, height: rect.height };
-    });
+    measureRows();
     initialRect = itemEl.getBoundingClientRect();
     const nextTop = rowRects[index + 1]?.top;
     const prevBottom = rowRects[index - 1] ? rowRects[index - 1].top + rowRects[index - 1].height : null;
@@ -80,7 +155,6 @@ export function attachLongPressDrag(listContainer, itemEl, index, { onDragStart,
     shiftAmount = initialRect.height + gap;
     currentToIndex = index;
 
-    // Create elevated floating ghost clone
     ghostEl = itemEl.cloneNode(true);
     ghostEl.classList.add('drag-ghost');
     ghostEl.style.position = 'fixed';
@@ -96,30 +170,47 @@ export function attachLongPressDrag(listContainer, itemEl, index, { onDragStart,
     itemEl.classList.add('is-drag-placeholder');
     document.body.classList.add('is-reordering-active');
 
-    // Trigger floating lift animation on next frame
     requestAnimationFrame(() => {
       ghostEl?.classList.add('is-lifted');
     });
+
+    if (scroller) {
+      stopAutoScroll();
+      autoScrollRaf = requestAnimationFrame(stepAutoScroll);
+    }
   }
 
   function updateShifts(toIdx) {
     rows.forEach((r, i) => {
       if (i === index) return;
       const dy = computeSiblingShift(i, index, toIdx, shiftAmount);
-      r.style.transition = 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)';
+      r.style.transition = 'transform 210ms cubic-bezier(0.22, 1, 0.36, 1)';
       r.style.transform = dy === 0 ? '' : `translate3d(0, ${dy}px, 0)`;
     });
   }
 
+  function detachPendingListeners() {
+    mode = null;
+    activeTouchId = null;
+    activePointerId = null;
+    scroller?.removeEventListener('scroll', onScrollerScroll);
+    window.removeEventListener('touchmove', onWindowTouchMove);
+    window.removeEventListener('touchend', onWindowTouchEnd);
+    window.removeEventListener('touchcancel', onWindowTouchCancel);
+    window.removeEventListener('pointermove', onWindowMouseMove);
+    window.removeEventListener('pointerup', onWindowMouseUp);
+    window.removeEventListener('pointercancel', onWindowMouseCancel);
+  }
+
   function cleanup(commit) {
     cancelHold();
-    if (!active) {
-      pointerId = null;
-      return;
-    }
+    stopAutoScroll();
+    const wasActive = active;
     const finalIndex = currentToIndex;
     active = false;
-    pointerId = null;
+    detachPendingListeners();
+
+    if (!wasActive) return;
 
     rows.forEach((r) => {
       r.style.transition = '';
@@ -133,70 +224,142 @@ export function attachLongPressDrag(listContainer, itemEl, index, { onDragStart,
       ghostEl = null;
     }
 
+    itemEl.dataset.justDragged = '1';
+    setTimeout(() => { delete itemEl.dataset.justDragged; }, 120);
+
     if (commit && finalIndex !== index) {
       onReorder?.(index, finalIndex);
     }
   }
 
-  itemEl.addEventListener('pointerdown', (e) => {
-    if (e.button && e.button !== 0) return;
+  function findTrackedTouch(touchList) {
+    for (let i = 0; i < touchList.length; i++) {
+      if (touchList[i].identifier === activeTouchId) return touchList[i];
+    }
+    return null;
+  }
+
+  // --- TOUCH PATH (Non-passive window touchmove prevents browser scroll from stealing active drag!) ---
+  function onWindowTouchMove(e) {
+    if (mode !== 'touch') return;
+    const t = findTrackedTouch(e.touches);
+    if (!t) return;
+    const dx = t.clientX - startX;
+    const dy = t.clientY - startY;
+
+    if (!active) {
+      if (Math.hypot(dx, dy) > MOVE_CANCEL_PX) {
+        cancelHold();
+        detachPendingListeners();
+      }
+      return;
+    }
+
+    // Active drag: block native page/container scroll completely!
+    if (e.cancelable) e.preventDefault();
+    updateDragAtY(t.clientY);
+  }
+
+  function onWindowTouchEnd(e) {
+    if (mode !== 'touch') return;
+    if (findTrackedTouch(e.changedTouches)) {
+      cleanup(true);
+    }
+  }
+
+  function onWindowTouchCancel() {
+    if (mode !== 'touch') return;
+    cleanup(false);
+  }
+
+  itemEl.addEventListener('touchstart', (e) => {
+    if (e.touches.length !== 1) return;
     if (e.target.closest?.('button, input, textarea, select, .no-drag')) return;
     if (itemEl.classList.contains('swipe-open')) return;
 
-    pointerId = e.pointerId;
-    startX = e.clientX;
-    startY = e.clientY;
+    const t = e.touches[0];
+    mode = 'touch';
+    activeTouchId = t.identifier;
+    startX = t.clientX;
+    startY = t.clientY;
+    lastClientY = t.clientY;
+    startScrollTop = scroller?.scrollTop || 0;
     cancelHold();
 
-    holdTimer = setTimeout(() => {
-      if (pointerId === null) return;
-      startFloatingDrag();
-      try { itemEl.setPointerCapture(pointerId); } catch {}
-    }, LONG_PRESS_MS);
-  });
+    scroller?.addEventListener('scroll', onScrollerScroll, { passive: true });
+    window.addEventListener('touchmove', onWindowTouchMove, { passive: false });
+    window.addEventListener('touchend', onWindowTouchEnd, { passive: true });
+    window.addEventListener('touchcancel', onWindowTouchCancel, { passive: true });
 
-  itemEl.addEventListener('pointermove', (e) => {
-    if (e.pointerId !== pointerId) return;
+    previewTimer = setTimeout(() => {
+      if (mode === 'touch' && !active) itemEl.classList.add('is-holding');
+    }, HOLD_PREVIEW_MS);
+
+    holdTimer = setTimeout(() => {
+      if (mode !== 'touch') return;
+      startFloatingDrag();
+    }, LONG_PRESS_MS);
+  }, { passive: true });
+
+  // --- DESKTOP MOUSE PATH ---
+  function onWindowMouseMove(e) {
+    if (mode !== 'mouse' || e.pointerId !== activePointerId) return;
     const dx = e.clientX - startX;
     const dy = e.clientY - startY;
 
     if (!active) {
       if (Math.hypot(dx, dy) > MOVE_CANCEL_PX) {
         cancelHold();
-        pointerId = null;
+        detachPendingListeners();
       }
       return;
     }
 
     e.preventDefault();
-    if (ghostEl) {
-      ghostEl.style.transform = `translate3d(0, ${dy}px, 0) scale(1.035)`;
-    }
+    updateDragAtY(e.clientY);
+  }
 
-    const dragCenterY = initialRect.top + initialRect.height / 2 + dy;
-    const nextIdx = computeDropIndex(dragCenterY, rowRects, index);
-    if (nextIdx !== currentToIndex) {
-      currentToIndex = nextIdx;
-      updateShifts(currentToIndex);
-      try { navigator.vibrate?.(10); } catch {}
-    }
-  });
-
-  itemEl.addEventListener('pointerup', (e) => {
-    if (e.pointerId !== pointerId) return;
-    const wasActive = active;
-    try { itemEl.releasePointerCapture(e.pointerId); } catch {}
+  function onWindowMouseUp(e) {
+    if (mode !== 'mouse' || e.pointerId !== activePointerId) return;
     cleanup(true);
-    if (wasActive) {
-      // Suppress synthetic click immediately after drop
-      itemEl.dataset.justDragged = '1';
-      setTimeout(() => { delete itemEl.dataset.justDragged; }, 80);
-    }
+  }
+
+  function onWindowMouseCancel() {
+    if (mode !== 'mouse') return;
+    cleanup(false);
+  }
+
+  itemEl.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'touch') return; // Handled by native touch path above
+    if (e.button && e.button !== 0) return;
+    if (e.target.closest?.('button, input, textarea, select, .no-drag')) return;
+    if (itemEl.classList.contains('swipe-open')) return;
+
+    mode = 'mouse';
+    activePointerId = e.pointerId;
+    startX = e.clientX;
+    startY = e.clientY;
+    lastClientY = e.clientY;
+    startScrollTop = scroller?.scrollTop || 0;
+    cancelHold();
+
+    scroller?.addEventListener('scroll', onScrollerScroll, { passive: true });
+    window.addEventListener('pointermove', onWindowMouseMove);
+    window.addEventListener('pointerup', onWindowMouseUp);
+    window.addEventListener('pointercancel', onWindowMouseCancel);
+
+    previewTimer = setTimeout(() => {
+      if (mode === 'mouse' && !active) itemEl.classList.add('is-holding');
+    }, HOLD_PREVIEW_MS);
+
+    holdTimer = setTimeout(() => {
+      if (mode !== 'mouse') return;
+      startFloatingDrag();
+    }, LONG_PRESS_MS);
   });
 
-  itemEl.addEventListener('pointercancel', () => cleanup(false));
   itemEl.addEventListener('contextmenu', (e) => {
-    if (active || holdTimer) e.preventDefault();
+    if (active || holdTimer || previewTimer) e.preventDefault();
   });
 
   return {

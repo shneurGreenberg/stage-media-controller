@@ -67,7 +67,7 @@ test('all getElementById() references in stage-static.js exist in docs/index.htm
   assert.deepEqual(missing, [], `Missing IDs in index.html: ${missing.join(', ')}`);
 });
 
-test('remote.html meets UI requirements: sticky combined dock, no search/reorder/tabs, reset all & rename', () => {
+test('remote.html meets UI requirements: pinned dock with BG & BGM controls, no search/reorder/tabs, reset all & rename', () => {
   const html = fs.readFileSync(path.join(DOCS_DIR, 'remote.html'), 'utf8');
   assert.ok(html.includes('lang="he" dir="rtl"'));
   assert.equal(html.includes('class="category-tabs"'), false, 'No top category tabs');
@@ -76,21 +76,39 @@ test('remote.html meets UI requirements: sticky combined dock, no search/reorder
   assert.equal(html.includes('drag-handle'), false, 'No drag dots');
   assert.ok(html.includes('class="sticky-dock"'), 'Sticky top dock present');
   assert.ok(html.includes('class="music-strip"'), 'Music strip integrated inside sticky top dock');
+  assert.ok(html.includes('id="quickAddBgBtn"'), 'Quick Add Background button in top dock');
+  assert.ok(html.includes('id="quickAddAudioBtn"'), 'Quick Add Background Music button in top dock');
+  assert.ok(html.includes('id="bgAudioManagerView"'), 'Unified Background & Music manager present');
+  assert.ok(html.includes('id="ytAudioForm"'), 'YouTube audio-only BGM form present');
+  assert.equal(html.includes('data-upload-kind="audios"'), false, 'Audio not inside main list add picker');
+  assert.equal(html.includes('data-upload-kind="backgrounds"'), false, 'Background not inside main list add picker');
   assert.ok(html.includes('id="renameFormView"'), 'Rename form present');
   assert.ok(html.includes('id="resetAllBtn"'), 'Reset All option present');
 });
 
-test('remote.css disables text selection globally except inputs', () => {
+test('remote.css disables text selection globally except inputs and pins top dock via viewport flex layout', () => {
   const css = fs.readFileSync(path.join(DOCS_DIR, 'remote.css'), 'utf8');
   assert.ok(css.includes('user-select: none'));
   assert.ok(css.includes('user-select: text'));
+  assert.ok(css.includes('height: 100dvh;'));
+  assert.ok(css.includes('flex: 0 0 auto;'));
 });
 
-test('stage-static.js enforces mutually exclusive visuals via stopAllVisuals', () => {
+test('stage-static.js enforces mutually exclusive visuals, BGM reverse fade-in, and YouTube audio-only BGM', () => {
   const js = fs.readFileSync(path.join(DOCS_DIR, 'js', 'stage-static.js'), 'utf8');
   assert.ok(js.includes('function stopAllVisuals('));
   assert.ok(js.includes("stopAllVisuals('visual')"));
   assert.ok(js.includes("stopAllVisuals('video')"));
   assert.ok(js.includes('stopAllVisuals(null)'));
   assert.ok(js.includes("case 'remote:reset-all':"));
+  assert.ok(js.includes('function resumeDuckedBackgroundMusic('));
+  assert.ok(js.includes("msg.action === 'play-youtube'"));
+  assert.ok(js.includes('function replaceLinkFrame('));
+  assert.ok(js.includes('function replaceBgYtFrame('));
+});
+
+test('drag-reorder.js prevents scroll-vs-drag collision with non-passive touchmove lock', () => {
+  const js = fs.readFileSync(path.join(DOCS_DIR, 'js', 'drag-reorder.js'), 'utf8');
+  assert.ok(js.includes("window.addEventListener('touchmove', onWindowTouchMove, { passive: false })"));
+  assert.ok(js.includes('e.preventDefault()'));
 });

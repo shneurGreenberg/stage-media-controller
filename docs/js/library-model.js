@@ -50,11 +50,11 @@ export function isImageFile(file) {
 }
 
 /**
- * Build a unified, ordered list of all playable/selectable items across local library + synced links.
+ * Build a unified, ordered list of playable stage rundown items across local library + synced links.
+ * - Master Backgrounds and Background Music live exclusively in the sticky top dock (NOT in the main list).
  * - Custom order stored in `library.order` (array of `${type}:${id}`).
  * - Newly uploaded local items not yet in `order` are placed at the TOP (most recent first).
  * - Links not yet in `order` follow in their native stage order.
- * - Backgrounds are also included (with default background accessible via quick picker or list).
  */
 export function buildUnifiedList(library, links = []) {
   const map = new Map();
@@ -71,8 +71,6 @@ export function buildUnifiedList(library, links = []) {
   for (const d of library?.decks || []) addItem('deck', d, newLocalEntries);
   for (const img of library?.images || []) addItem('image', img, newLocalEntries);
   for (const v of library?.videos || []) addItem('video', v, newLocalEntries);
-  for (const a of library?.audios || []) addItem('audio', a, newLocalEntries);
-  for (const b of library?.backgrounds || []) addItem('background', b, newLocalEntries);
   for (const l of links || []) addItem('link', l, newLinkEntries);
 
   // Sort unseen local entries newest-first so freshly uploaded files appear immediately at the top
