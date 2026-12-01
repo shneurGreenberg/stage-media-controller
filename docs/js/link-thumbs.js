@@ -6,6 +6,7 @@
  * Every thumbnail starts as a placeholder and is upgraded when the image is available; failures keep the placeholder.
  */
 import { classifyUrl, hostOf } from './links.js';
+import { svgIcon } from './icons.js';
 
 const CACHE_KEY = 'smc_thumb_cache_v1';
 const MAX_CACHE = 80;
@@ -103,7 +104,15 @@ export function attachThumb(el, item) {
   el.classList.add(`kind-${info.kind}`);
   const ph = document.createElement('span');
   ph.className = 'lk-thumb-ph';
-  ph.textContent = info.kind === 'youtube' ? '▶' : info.kind === 'video' ? '🎞️' : (hostOf(item.url)[0] || '🌐').toUpperCase();
+  if (info.kind === 'youtube') {
+    ph.innerHTML = svgIcon('play', 18);
+  } else if (info.kind === 'video') {
+    ph.innerHTML = svgIcon('video', 20);
+  } else if (info.kind === 'slides') {
+    ph.innerHTML = svgIcon('slides', 20);
+  } else {
+    ph.innerHTML = svgIcon('globe', 18);
+  }
   el.appendChild(ph);
 
   const addImg = (src, cls = '') => {

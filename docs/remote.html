@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#060a14" />
+  <meta name="theme-color" content="#0a0c10" />
   <title>שלט במה — Stage Controller</title>
   <link rel="stylesheet" href="./remote.css" />
 </head>
@@ -150,12 +150,12 @@
             <span class="music-empty-ic" data-icon="music" data-size="16"></span>
             <div class="music-text">
               <div class="music-title">מוזיקת רקע</div>
-              <div class="music-meta">קובץ שמע או קישור YouTube (שמע בלבד)</div>
+              <div class="music-meta">קובץ MP3 או שמע מ-YouTube</div>
             </div>
           </div>
-          <button id="quickAddAudioBtn" class="btn btn-dock-add" type="button">
+          <button id="quickAddAudioBtn" class="btn btn-dock-add" type="button" title="הוסף מוזיקת רקע" aria-label="הוסף מוזיקת רקע">
             <span class="btn-ic" data-icon="plus" data-size="14"></span>
-            <span>הוסף מוזיקת רקע</span>
+            <span>הוסף שמע</span>
           </button>
         </div>
 
@@ -172,6 +172,11 @@
                 <div id="audioTrackMeta" class="music-meta">מוכן לנגינה ברקע</div>
               </div>
             </div>
+            <button id="quickChangeAudioBtn" class="m-btn" type="button" title="החלף או הוסף מוזיקת רקע" aria-label="החלף מוזיקת רקע">
+              <span class="btn-ic" data-icon="plus" data-size="14"></span>
+            </button>
+          </div>
+          <div class="music-controls-row">
             <div class="music-actions">
               <button id="audioPlayPauseBtn" class="m-btn m-btn-primary" type="button" title="נגן / השהה" aria-label="נגן או השהה מוזיקת רקע">
                 <span id="audioPlayIcon" class="btn-ic" data-icon="play" data-size="14"></span>
@@ -185,15 +190,12 @@
               <button id="audioStopBtn" class="m-btn" type="button" disabled title="עצור" aria-label="עצור מוזיקת רקע">
                 <span class="btn-ic" data-icon="stop" data-size="13"></span>
               </button>
-              <button id="quickChangeAudioBtn" class="m-btn" type="button" title="החלף או הוסף מוזיקת רקע" aria-label="החלף מוזיקת רקע">
-                <span class="btn-ic" data-icon="plus" data-size="14"></span>
-              </button>
             </div>
-          </div>
-          <div id="audioVolRow" class="mini-vol-row">
-            <span class="vol-ic" data-icon="music" data-size="13"></span>
-            <input id="audioVolumeSlider" class="range-slider" type="range" min="0" max="1" step="0.02" value="0.75" aria-label="עוצמת מוזיקת רקע" />
-            <span id="audioVolumePct" class="vol-pct">75%</span>
+            <div id="audioVolRow" class="mini-vol-row music-vol-inline">
+              <span class="vol-ic" data-icon="music" data-size="13"></span>
+              <input id="audioVolumeSlider" class="range-slider" type="range" min="0" max="1" step="0.02" value="0.75" aria-label="עוצמת מוזיקת רקע" />
+              <span id="audioVolumePct" class="vol-pct">75%</span>
+            </div>
           </div>
         </div>
       </section>
@@ -293,7 +295,7 @@
         <div class="list-meta-bar">
           <span id="listTotalCount" class="list-count-text">0 פריטים</span>
           <span id="presyncBadge" class="presync-badge hidden" aria-live="polite"></span>
-          <span class="list-gesture-hint">לחיצה ארוכה לסידור · החלקה שמאלה לשם/מחיקה</span>
+          <span class="list-gesture-hint">לחיצה ארוכה לסידור · החלקה לשם/מחיקה</span>
         </div>
         <div id="unifiedList" class="unified-list" aria-live="polite"></div>
       </section>

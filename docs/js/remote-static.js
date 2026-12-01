@@ -600,6 +600,9 @@ function openSheet(mode = 'picker', payload = null) {
 }
 
 function closeSheet() {
+  if (document.activeElement && addSheetBackdrop.contains(document.activeElement)) {
+    document.activeElement.blur();
+  }
   addSheetBackdrop.classList.add('hidden');
   addSheetBackdrop.setAttribute('aria-hidden', 'true');
   renamingEntry = null;
@@ -683,7 +686,14 @@ async function renderBgPickerList() {
     foot.className = 'bg-option-foot';
     const lbl = document.createElement('div');
     lbl.className = 'bg-option-label';
-    lbl.textContent = isActive ? `✓ ${bg.title}` : bg.title;
+    if (isActive) {
+      lbl.innerHTML = svgIcon('check', 13);
+      const t = document.createElement('span');
+      t.textContent = bg.title;
+      lbl.appendChild(t);
+    } else {
+      lbl.textContent = bg.title;
+    }
     foot.appendChild(lbl);
 
     if (!bg.isDefault) {
@@ -870,7 +880,7 @@ function renderAudioPickerList() {
     subEl.textContent = isYt
       ? 'YouTube · שמע בלבד'
       : isSynced
-      ? 'קובץ שמע · מוכן במסך ✓'
+      ? 'קובץ שמע · מוכן במסך'
       : 'קובץ שמע מקומי';
     info.append(titleEl, subEl);
 
@@ -1587,7 +1597,8 @@ function renderStageState() {
   }
   stageUnlockWarn.classList.toggle('hidden', Boolean(stageState.stageAudioUnlocked));
   qrToggleBtn.classList.toggle('qr-active', Boolean(stageState.showQr));
-  qrToggleLabel.textContent = stageState.showQr ? 'QR מוצג' : 'QR';
+  qrToggleLabel.textContent = 'QR';
+  qrToggleBtn.setAttribute('aria-pressed', String(Boolean(stageState.showQr)));
 
   const vis = stageState.visual || { type: 'idle' };
   const isLive = vis.type !== 'idle';

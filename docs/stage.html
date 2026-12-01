@@ -32,7 +32,7 @@
 
     <!-- Links Layer: YouTube embed / web page iframe (fullscreen) -->
     <div id="linkLayer" class="layer link-layer">
-      <iframe id="linkFrame" class="link-frame" title="link" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
+      <iframe id="linkFrame" class="link-frame" title="link" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin"></iframe>
       <div id="linkFallback" class="link-fallback hidden">
         <div class="link-fallback-card">
           <div id="linkFallbackTitle" class="link-fallback-title"></div>
@@ -45,12 +45,12 @@
 
     <!-- Links + background drawer (PC side editing; stage is the source of truth) -->
     <button id="linksToggleBtn" class="links-toggle" type="button" title="קישורים ורקע (L)">
-      <span aria-hidden="true">🔗</span><span>קישורים</span>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><span>קישורים</span>
     </button>
     <aside id="linksDrawer" class="links-drawer" aria-hidden="true" aria-label="קישורים ורקע">
       <div class="links-drawer-head">
         <div class="links-drawer-title">קישורים ורקע</div>
-        <button id="linksCloseBtn" class="links-close" type="button" aria-label="סגור">✕</button>
+        <button id="linksCloseBtn" class="links-close" type="button" aria-label="סגור"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
       <div class="links-drawer-body">
         <div id="stageLinksRoot"></div>

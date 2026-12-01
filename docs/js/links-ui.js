@@ -4,6 +4,7 @@
  */
 import { hostOf, normalizeUrl } from './links.js';
 import { attachThumb } from './link-thumbs.js';
+import { svgIcon } from './icons.js';
 
 export function createLinksPanel(root, { getLinks, isLive, onPlay, onOp, canEdit = () => true, onBlocked }) {
   root.classList.add('lk-root');
@@ -184,23 +185,24 @@ export function createLinksPanel(root, { getLinks, isLive, onPlay, onOp, canEdit
       }
 
       const tools = el('div', 'lk-tools');
-      const mk = (label, aria, fn, cls = '') => {
-        const b = el('button', `lk-tool ${cls}`.trim(), label);
+      const mk = (iconName, aria, fn, cls = '') => {
+        const b = el('button', `lk-tool ${cls}`.trim());
         b.type = 'button';
+        b.innerHTML = svgIcon(iconName, 14);
         b.setAttribute('aria-label', aria);
         b.title = aria;
         b.addEventListener('click', fn);
         return b;
       };
-      const up = mk('▲', 'הזז למעלה', () => guard() && onOp({ op: 'move', id: item.id, delta: -1 }));
+      const up = mk('chevronUp', 'הזז למעלה', () => guard() && onOp({ op: 'move', id: item.id, delta: -1 }));
       up.disabled = index === 0;
-      const down = mk('▼', 'הזז למטה', () => guard() && onOp({ op: 'move', id: item.id, delta: 1 }));
+      const down = mk('chevronDown', 'הזז למטה', () => guard() && onOp({ op: 'move', id: item.id, delta: 1 }));
       down.disabled = index === links.length - 1;
       tools.append(
-        mk('✎', 'ערוך', () => openForm(item.id)),
+        mk('rename', 'ערוך', () => openForm(item.id)),
         up,
         down,
-        mk('✕', 'הסר', () => {
+        mk('close', 'הסר', () => {
           if (!guard()) return;
           pendingRemove = item.id;
           armConfirm();
