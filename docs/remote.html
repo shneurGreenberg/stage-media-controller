@@ -225,12 +225,6 @@
 
     <!-- Independently Scrollable Rundown Area (Top dock stays 100% pinned above!) -->
     <main id="controllerMain" class="main-content">
-      <!-- Native Pull-to-Refresh Indicator -->
-      <div id="ptrIndicator" class="ptr-indicator" aria-hidden="true">
-        <span class="ptr-ic" data-icon="restart" data-size="15"></span>
-        <span id="ptrText" class="ptr-text">משוך לרענון חיבור</span>
-      </div>
-
       <!-- Local PREVIEW Panel (Phone-only preview for decks/slides) -->
       <section id="previewPanel" class="preview-panel hidden" aria-label="תצוגה מקדימה מקומית">
         <div class="preview-header">
@@ -455,6 +449,14 @@
 
       <!-- 5. Settings & Reset All View -->
       <div id="settingsView" class="settings-view hidden">
+        <div class="settings-card">
+          <div class="settings-card-title">חיבור למסך אחר</div>
+          <p class="settings-card-desc">השלט שומר אוטומטית את קוד המסך האחרון כדי להישאר מחובר. כדי להתחבר למחשב אחר, לחצו כאן.</p>
+          <button id="switchSessionBtn" class="btn btn-ghost" type="button">
+            <span class="btn-ic" data-icon="wifi" data-size="16"></span>
+            <span>החלף קוד מסך</span>
+          </button>
+        </div>
         <div class="settings-card">
           <div class="settings-card-title">איפוס מלא לאירוע חדש</div>
           <p class="settings-card-desc">מוחק את כל המצגות, התמונות, הסרטונים, מוזיקת הרקע, הקישורים והרקעים המותאמים אישית — ומחזיר את המערכת נקייה לחלוטין.</p>

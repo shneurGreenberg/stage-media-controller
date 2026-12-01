@@ -108,11 +108,18 @@ const state = {
 function getSessionId() {
   const params = new URLSearchParams(window.location.search);
   const fromUrl = params.get('session');
-  if (fromUrl) return fromUrl.trim().toUpperCase();
-  const saved = sessionStorage.getItem('static_stage_session');
-  if (saved) return saved;
+  if (fromUrl) {
+    const clean = fromUrl.trim().toUpperCase();
+    try { localStorage.setItem('static_stage_session', clean); } catch {}
+    return clean;
+  }
+  try {
+    const saved = localStorage.getItem('static_stage_session') || sessionStorage.getItem('static_stage_session');
+    if (saved) return saved.trim().toUpperCase();
+  } catch {}
   const fresh = makeSessionCode();
-  sessionStorage.setItem('static_stage_session', fresh);
+  try { localStorage.setItem('static_stage_session', fresh); } catch {}
+  try { sessionStorage.setItem('static_stage_session', fresh); } catch {}
   return fresh;
 }
 

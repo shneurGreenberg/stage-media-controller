@@ -138,3 +138,39 @@ test('StageHost reassembles both binary and base64 WSS-MQTT chunked transfers an
     globalThis.WebSocket = origWs;
   }
 });
+
+test('StageHost deduplicates repeated reconnects from the same persistent deviceId across brokers', async () => {
+  const origWs = globalThis.WebSocket;
+  globalThis.WebSocket = undefined;
+  const counts = [];
+  try {
+    const host = new StageHost('DEDUP1', {
+      onRemoteCountChange: (n) => counts.push(n),
+    });
+    const fakeBrokerA = { connected: true, publish: () => true };
+    const fakeBrokerB = { connected: true, publish: () => true };
+
+    // Same phone sends hello 7 times across different brokers -> MUST stay exactly 1 connected remote!
+    for (let i = 0; i < 7; i++) {
+      await host._onMqttText(
+        JSON.stringify({ type: 'mqtt:hello', _cid: 'dev_phone_abc' }),
+        i % 2 === 0 ? fakeBrokerA : fakeBrokerB,
+        i % 2
+      );
+    }
+    assert.equal(host.connections.size, 1);
+    assert.deepEqual(counts, [1]);
+
+    // Second distinct phone joins -> count becomes 2
+    await host._onMqttText(JSON.stringify({ type: 'mqtt:hello', _cid: 'dev_phone_xyz' }), fakeBrokerA, 0);
+    assert.equal(host.connections.size, 2);
+
+    // First phone closes tab -> mqtt:bye removes it cleanly back to 1
+    await host._onMqttText(JSON.stringify({ type: 'mqtt:bye', _cid: 'dev_phone_abc' }), fakeBrokerA, 0);
+    assert.equal(host.connections.size, 1);
+
+    host.destroy();
+  } finally {
+    globalThis.WebSocket = origWs;
+  }
+});

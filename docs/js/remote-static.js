@@ -48,8 +48,6 @@ const pairPrompt = document.getElementById('pairPrompt');
 const pairForm = document.getElementById('pairForm');
 const pairCodeInput = document.getElementById('pairCodeInput');
 const controllerMain = document.getElementById('controllerMain');
-const ptrIndicator = document.getElementById('ptrIndicator');
-const ptrText = document.getElementById('ptrText');
 const stageUnlockWarn = document.getElementById('stageUnlockWarn');
 const transferBanner = document.getElementById('transferBanner');
 const transferProgressFill = document.getElementById('transferProgressFill');
@@ -164,6 +162,7 @@ const ytAudioCancelBtn = document.getElementById('ytAudioCancelBtn');
 const audioPickerList = document.getElementById('audioPickerList');
 
 const settingsView = document.getElementById('settingsView');
+const switchSessionBtn = document.getElementById('switchSessionBtn');
 const resetAllBtn = document.getElementById('resetAllBtn');
 const resetAllConfirm = document.getElementById('resetAllConfirm');
 const resetAllYesBtn = document.getElementById('resetAllYesBtn');
@@ -577,88 +576,16 @@ connBadge.addEventListener('keydown', (e) => {
   }
 });
 
-// --- Native Pull-to-Refresh at Top of Rundown List ---
-(function initPullToRefresh() {
-  let tracking = false;
-  let startY = 0;
-  let startX = 0;
-  let pullPx = 0;
-  let triggered = false;
-  const THRESHOLD = 56;
-
-  function resetPtr(delay = 0) {
-    const finish = () => {
-      ptrIndicator.style.height = '0px';
-      ptrIndicator.style.opacity = '0';
-      ptrIndicator.classList.remove('is-ready', 'is-refreshing');
-      ptrIndicator.setAttribute('aria-hidden', 'true');
-      pullPx = 0;
-      triggered = false;
-    };
-    if (delay > 0) setTimeout(finish, delay);
-    else finish();
-  }
-
-  controllerMain.addEventListener('touchstart', (e) => {
-    if (e.touches.length !== 1) return;
-    if (controllerMain.scrollTop > 2) return;
-    if (document.body.classList.contains('is-reordering-active')) return;
-    if (!addSheetBackdrop.classList.contains('hidden')) return;
-    tracking = true;
-    triggered = false;
-    pullPx = 0;
-    startY = e.touches[0].clientY;
-    startX = e.touches[0].clientX;
-  }, { passive: true });
-
-  controllerMain.addEventListener('touchmove', (e) => {
-    if (!tracking || e.touches.length !== 1) return;
-    if (document.body.classList.contains('is-reordering-active') || controllerMain.scrollTop > 2) {
-      tracking = false;
-      resetPtr();
-      return;
-    }
-    const dy = e.touches[0].clientY - startY;
-    const dx = Math.abs(e.touches[0].clientX - startX);
-    if (dy <= 10 || dx > dy) {
-      if (pullPx > 0) resetPtr();
-      return;
-    }
-    pullPx = Math.min(76, Math.round((dy - 10) * 0.55));
-    ptrIndicator.style.height = `${pullPx}px`;
-    ptrIndicator.style.opacity = String(Math.min(1, pullPx / 42));
-    ptrIndicator.setAttribute('aria-hidden', 'false');
-    const ready = pullPx >= THRESHOLD;
-    ptrIndicator.classList.toggle('is-ready', ready);
-    ptrText.textContent = ready ? 'שחרר לרענון חיבור' : 'משוך לרענון חיבור';
-  }, { passive: true });
-
-  controllerMain.addEventListener('touchend', () => {
-    if (!tracking) return;
-    tracking = false;
-    if (pullPx >= THRESHOLD && !triggered) {
-      triggered = true;
-      ptrIndicator.classList.remove('is-ready');
-      ptrIndicator.classList.add('is-refreshing');
-      ptrIndicator.style.height = '44px';
-      ptrIndicator.style.opacity = '1';
-      ptrText.textContent = 'מרענן חיבור...';
-      forceRefreshConnection();
-      resetPtr(850);
-    } else {
-      resetPtr();
-    }
-  }, { passive: true });
-
-  controllerMain.addEventListener('touchcancel', () => {
-    tracking = false;
-    resetPtr();
-  }, { passive: true });
-})();
+const LAST_SESSION_KEY = 'smc_last_session';
 
 function connectToSession(code, prefBroker = 0) {
+  if (client) {
+    try { client.destroy(); } catch {}
+    client = null;
+  }
   sessionId = code.trim().toUpperCase();
   brokerIndex = Number.isInteger(Number(prefBroker)) ? Number(prefBroker) : 0;
+  try { localStorage.setItem(LAST_SESSION_KEY, sessionId); } catch {}
   sessionBadge.textContent = sessionId;
   pairPrompt.classList.add('hidden');
   controllerMain.classList.remove('hidden');
@@ -1182,6 +1109,25 @@ renameFormView.addEventListener('submit', async (e) => {
     showToast('השם עודכן');
   }
   closeSheet();
+});
+
+// --- Switch Screen Code ---
+switchSessionBtn.addEventListener('click', () => {
+  closeSheet();
+  try { client?.destroy(); } catch {}
+  client = null;
+  sessionId = null;
+  try { localStorage.removeItem(LAST_SESSION_KEY); } catch {}
+  sessionBadge.textContent = '------';
+  setConnectionUI('offline', '');
+  const url = new URL(window.location.href);
+  url.searchParams.delete('session');
+  url.searchParams.delete('b');
+  window.history.replaceState({}, '', url.toString());
+  pairCodeInput.value = '';
+  controllerMain.classList.add('hidden');
+  pairPrompt.classList.remove('hidden');
+  setTimeout(() => pairCodeInput.focus(), 60);
 });
 
 // --- Reset All (Universal Clean Slate with Inline Confirmation) ---
@@ -2388,7 +2334,9 @@ async function init() {
   await renderUnifiedList(true);
 
   const params = new URLSearchParams(window.location.search);
-  const code = params.get('session');
+  const urlCode = params.get('session');
+  const savedCode = (() => { try { return localStorage.getItem(LAST_SESSION_KEY); } catch { return null; } })();
+  const code = urlCode || savedCode;
   const bParam = Number(params.get('b') || 0);
   if (code) {
     connectToSession(code, bParam);

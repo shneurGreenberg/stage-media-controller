@@ -165,7 +165,8 @@ export class MiniMqttClient {
 
       this.ws.onopen = () => {
         try {
-          this.ws.send(buildConnectPacket(this.clientId, 25));
+          // 120s keepAlive -> brokers keep the socket alive up to ~3 min while mobile OS throttles background tabs!
+          this.ws.send(buildConnectPacket(this.clientId, 120));
         } catch (err) {
           done(false, err);
         }
@@ -190,7 +191,7 @@ export class MiniMqttClient {
               if (this.connected && this.ws?.readyState === 1) {
                 try { this.ws.send(buildPingReqPacket()); } catch {}
               }
-            }, 20000);
+            }, 25000);
             if (this.topics.length) {
               this.ws.send(buildSubscribePacket(this._packetId++, this.topics));
             } else {
