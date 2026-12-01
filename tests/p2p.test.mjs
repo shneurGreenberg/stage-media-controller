@@ -85,7 +85,12 @@ test('StageHost reassembles both binary and base64 WSS-MQTT chunked transfers an
     assert.equal(received.length, 1);
     assert.equal(received[0].assetId, 'wss_slide');
     assert.equal(received[0].text, new TextDecoder().decode(payload));
-    assert.deepEqual(sent, [{ type: 'asset:ready', assetId: 'wss_slide' }]);
+    assert.deepEqual(sent.filter((m) => m.type !== 'asset:state'), [{ type: 'asset:ready', assetId: 'wss_slide' }]);
+    // asset:start is answered with the resumable-transfer state (everything missing at first)
+    const startState = sent.find((m) => m.type === 'asset:state');
+    assert.equal(startState.known, true);
+    assert.equal(startState.received, 0);
+    assert.deepEqual(startState.missing, [[0, totalChunks - 1]]);
 
     // Test asset:cancel cleans up aborted background transfer cleanly
     await host._handleMessage({ type: 'asset:start', assetId: 'bg_abort', mimeType: 'text/plain', totalChunks: 5, totalBytes: 500 }, fakeConn);
@@ -122,7 +127,13 @@ test('StageHost reassembles both binary and base64 WSS-MQTT chunked transfers an
     await host._handleMessage({ type: 'asset:chunk', assetId: 'drop_test', index: 0, data: new TextEncoder().encode('AAA') }, fakeConn);
     await host._handleMessage({ type: 'asset:chunk', assetId: 'drop_test', index: 2, data: new TextEncoder().encode('CCC') }, fakeConn);
     await host._handleMessage({ type: 'asset:end', assetId: 'drop_test' }, fakeConn);
-    assert.deepEqual(sent, [{ type: 'asset:missing', assetId: 'drop_test', missing: [1] }]);
+    assert.deepEqual(sent.filter((m) => m.type === 'asset:missing'), [{ type: 'asset:missing', assetId: 'drop_test', missing: [1] }]);
+    const st = sent.filter((m) => m.type === 'asset:state').pop();
+    assert.deepEqual(st.missing, [[1, 1]]);
+    // an unknown transfer (e.g. stage reloaded) is reported as such, so the phone restarts it
+    sent.length = 0;
+    await host._handleMessage({ type: 'asset:probe', assetId: 'nope' }, fakeConn);
+    assert.equal(sent[0].known, false);
     assert.equal(received.length, 2); // Not finalized yet!
 
     // Retransmit missing chunk 1 + end -> completes cleanly!
@@ -131,7 +142,7 @@ test('StageHost reassembles both binary and base64 WSS-MQTT chunked transfers an
     await host._handleMessage({ type: 'asset:end', assetId: 'drop_test' }, fakeConn);
     assert.equal(received.length, 3);
     assert.equal(received[2].text, 'AAABBBCCC');
-    assert.deepEqual(sent, [{ type: 'asset:ready', assetId: 'drop_test' }]);
+    assert.deepEqual(sent.filter((m) => m.type !== 'asset:state'), [{ type: 'asset:ready', assetId: 'drop_test' }]);
 
     host.destroy();
   } finally {

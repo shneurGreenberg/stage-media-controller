@@ -12,6 +12,19 @@
  *           for zero head-of-line blocking and LAN-speed transfers when network permits.
  */
 import { MiniMqttClient } from './mqtt-mini.js';
+import {
+  deriveSessionKeys,
+  encryptPayload,
+  decryptPayload,
+  encodeJsonPlain,
+  decodeJsonPlain,
+  normalizeSecret,
+  SeenIds,
+  backoffDelay,
+  commandNeedsAck,
+  toRanges,
+  fromRanges,
+} from './secure-channel.js';
 
 export const RELAY_BROKERS = [
   'wss://broker-cn.emqx.io:8084/mqtt', // China/Alibaba Cloud — works cleanly in Russia without VPN
@@ -39,8 +52,26 @@ const RTC_CONFIG = {
     { urls: 'stun:stun.voip.blackberry.com:3478' },
     { urls: 'stun:stun.nextcloud.com:443' },
     { urls: 'stun:stun.l.google.com:19302' },
+    // TURN relay fallback (from commit e63dfe0): lets the WebRTC upgrade succeed behind CGNAT / symmetric NAT.
+    // MQTT relay stays the always-on fallback, so a dead TURN server can never break the connection.
+    {
+      urls: [
+        'turn:turn.evan-brass.net',
+        'turn:turn.evan-brass.net?transport=tcp',
+        'turns:turn.evan-brass.net:443?transport=tcp',
+      ],
+      username: 'guest',
+      credential: 'password',
+    },
+    {
+      urls: ['turn:freeturn.net:3478', 'turn:freeturn.net:3478?transport=tcp', 'turns:freeturn.net:5349'],
+      username: 'free',
+      credential: 'free',
+    },
   ],
+  iceCandidatePoolSize: 2,
 };
+export { RTC_CONFIG };
 
 export function makeSessionCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -114,6 +145,63 @@ function topicRoot(sessionId) {
 }
 
 const DEVICE_ID_STORAGE_KEY = 'smc_remote_device_id';
+const LAST_BROKER_KEY = 'smc_last_broker';
+const CMD_TTL_MS = 12000;             // queued/retried important commands expire after this
+const TRANSFER_IDLE_TIMEOUT_MS = 70000; // fail a file transfer only if NOTHING progresses for this long
+const TRANSFER_KEEP_MS = 5 * 60 * 1000; // stage keeps partial uploads this long so a reconnect can resume
+/** Opt-in connection log: run localStorage.setItem('smc_debug','1') in the page console, then reload. */
+const dbg = (...a) => {
+  try {
+    if (localStorage.getItem('smc_debug') === '1') console.debug('[smc]', ...a);
+  } catch {}
+};
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * MQTT client whose payloads are AES-GCM encrypted (see secure-channel.js). Same API as MiniMqttClient:
+ * publish(topic, obj) / publishBinary(topic, bytes) encrypt in order; incoming frames are decrypted
+ * (undecryptable frames from strangers are silently dropped) before reaching onMessage(topic, text|null, bytes).
+ */
+export class SecureMqttClient extends MiniMqttClient {
+  constructor(url, opts, sec) {
+    const userOnMessage = opts.onMessage;
+    super(url, { ...opts, onMessage: null });
+    this._sec = sec;
+    this._userOnMessage = userOnMessage;
+    this._tx = Promise.resolve();
+    this._rx = Promise.resolve();
+    this.onMessage = (topic, _text, raw) => {
+      this._rx = this._rx
+        .then(async () => {
+          const plain = await decryptPayload(this._sec.key, raw);
+          if (!plain || plain.length === 0) return;
+          if (plain[0] === BINARY_FRAME_MAGIC) this._userOnMessage?.(topic, null, plain);
+          else this._userOnMessage?.(topic, decodeJsonPlain(plain), plain);
+        })
+        .catch(() => {});
+    };
+  }
+
+  _enqueue(topic, plain) {
+    if (!this.connected || !this.ws || this.ws.readyState !== 1) return false;
+    this._tx = this._tx
+      .then(async () => {
+        if (!this.connected) return;
+        const wire = await encryptPayload(this._sec.key, plain);
+        super.publishBinary(topic, wire);
+      })
+      .catch(() => {});
+    return true;
+  }
+
+  publish(topic, objOrString) {
+    return this._enqueue(topic, encodeJsonPlain(objOrString));
+  }
+
+  publishBinary(topic, bytes) {
+    return this._enqueue(topic, bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+  }
+}
 
 /**
  * Stable per-device logical identity persisted in localStorage.
@@ -141,8 +229,15 @@ export function getPersistentDeviceId() {
  * + local BroadcastChannel + automatic WebRTC DataChannel acceleration.
  */
 export class StageHost {
-  constructor(sessionId, { onRemoteCountChange, onCommand, onAssetReceived, onStatusChange }) {
+  constructor(sessionId, { secret = '', getHeartbeat = null, onRemoteCountChange, onCommand, onAssetReceived, onStatusChange }) {
     this.sessionId = sessionId.toUpperCase();
+    this.secret = normalizeSecret(secret);
+    this.getHeartbeat = getHeartbeat;
+    this._sec = null;
+    this._seen = new SeenIds();
+    this._brokerAttempts = new Map(); // brokerIndex -> consecutive failures (drives exponential backoff)
+    this._hbTimer = null;
+    this._sweepTimer = null;
     this.onRemoteCountChange = onRemoteCountChange;
     this.onCommand = onCommand;
     this.onAssetReceived = onAssetReceived;
@@ -159,19 +254,62 @@ export class StageHost {
     this._retryTimers = new Map();
     this._pruneTimer = null;
 
-    this._onOnline = () => this._ensureAllBrokers();
+    this._onOnline = () => this._ensureAllBrokers(true);
     this._onVisible = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        this._ensureAllBrokers();
+        this._ensureAllBrokers(true);
       }
+    };
+    // Tab closing/reloading: tell phones right away so their indicator is accurate instead of waiting for a timeout.
+    this._onPageHide = (ev) => {
+      if (!ev?.persisted) this.broadcast({ type: 'stage:offline' });
     };
 
     this._initBroadcastChannel();
     if (typeof WebSocket !== 'undefined') {
-      this._connectAllBrokers();
-      if (typeof window !== 'undefined') window.addEventListener('online', this._onOnline);
+      this._secReady = deriveSessionKeys(this.sessionId, this.secret)
+        .then((sec) => {
+          if (this.destroyed) return;
+          this._sec = sec;
+          this._connectAllBrokers();
+        })
+        .catch(() => this.onStatusChange?.('error', { reason: 'crypto' }));
+      if (typeof window !== 'undefined') {
+        window.addEventListener('online', this._onOnline);
+        window.addEventListener('pagehide', this._onPageHide);
+      }
       if (typeof document !== 'undefined') document.addEventListener('visibilitychange', this._onVisible);
     }
+    this._hbTimer = setInterval(() => this._sendHeartbeat(), 6000);
+    this._sweepTimer = setInterval(() => this._sweepTransfers(), 30000);
+  }
+
+  _root() {
+    return `smctrl/v3/${this.sessionId}/${this._sec?.tag || 'x'}`;
+  }
+
+  /** Liveness + revision beacon: phones detect a silent stage within seconds and resync if they missed an update. */
+  _sendHeartbeat() {
+    if (this.destroyed || this.connections.size === 0) return;
+    let extra = {};
+    try { extra = this.getHeartbeat?.() || {}; } catch {}
+    this.broadcast({ type: 'stage:hb', ...extra, t: Date.now() });
+  }
+
+  _sweepTransfers() {
+    const now = Date.now();
+    for (const [id, t] of this.incomingTransfers.entries()) {
+      if (now - (t.lastAt || 0) > TRANSFER_KEEP_MS) this.incomingTransfers.delete(id); // frees partial chunks
+    }
+  }
+
+  /** Health snapshot for diagnostics/UI: which brokers are currently connected. */
+  getBrokerStatus() {
+    return RELAY_BROKERS.map((url, idx) => ({
+      url,
+      connected: Boolean(this.mqttClients.get(idx)?.connected),
+      failures: this._brokerAttempts.get(idx) || 0,
+    }));
   }
 
   _initBroadcastChannel() {
@@ -241,11 +379,12 @@ export class StageHost {
     }, 10000);
   }
 
-  _ensureAllBrokers() {
-    if (this.destroyed) return;
+  _ensureAllBrokers(resetBackoff = false) {
+    if (this.destroyed || !this._sec) return;
     for (let idx = 0; idx < RELAY_BROKERS.length; idx++) {
       const existing = this.mqttClients.get(idx);
       if (!existing || !existing.connected) {
+        if (resetBackoff) this._brokerAttempts.set(idx, 0); // network came back / tab visible: retry now
         this._connectSingleBroker(idx);
       }
     }
@@ -261,10 +400,10 @@ export class StageHost {
       this.mqttClients.delete(idx);
     }
 
-    const toStageTopic = `${topicRoot(this.sessionId)}/to-stage`;
+    const toStageTopic = `${this._root()}/to-stage`;
     const cid = `stg_${this.sessionId}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
 
-    const client = new MiniMqttClient(RELAY_BROKERS[idx], {
+    const client = new SecureMqttClient(RELAY_BROKERS[idx], {
       clientId: cid,
       topics: [toStageTopic],
       onMessage: (_topic, text, raw) => this._onMqttPayload(text, raw, client, idx),
@@ -281,10 +420,13 @@ export class StageHost {
         if (this.mqttClients.size === 0) {
           this.onStatusChange?.('reconnecting');
         }
+        // Dropped broker: retry quickly once (sockets get reset by NAT/proxies), then back off exponentially.
+        const attempt = this._brokerAttempts.get(idx) || 0;
+        this._brokerAttempts.set(idx, attempt + 1);
         clearTimeout(this._retryTimers.get(idx));
-        this._retryTimers.set(idx, setTimeout(() => this._connectSingleBroker(idx), 2200));
+        this._retryTimers.set(idx, setTimeout(() => this._connectSingleBroker(idx), attempt === 0 ? 800 : backoffDelay(attempt - 1)));
       },
-    });
+    }, this._sec);
 
     try {
       await client.connect(6000);
@@ -293,6 +435,7 @@ export class StageHost {
         return;
       }
       this.mqttClients.set(idx, client);
+      this._brokerAttempts.set(idx, 0);
       if (!this.mqtt || !this.mqtt.connected) {
         this.mqtt = client;
         this.brokerIndex = idx;
@@ -309,8 +452,10 @@ export class StageHost {
       if (this.mqttClients.size === 0) {
         this.onStatusChange?.('reconnecting');
       }
+      const attempt = this._brokerAttempts.get(idx) || 0;
+      this._brokerAttempts.set(idx, attempt + 1);
       clearTimeout(this._retryTimers.get(idx));
-      this._retryTimers.set(idx, setTimeout(() => this._connectSingleBroker(idx), 4000));
+      this._retryTimers.set(idx, setTimeout(() => this._connectSingleBroker(idx), backoffDelay(attempt)));
     }
   }
 
@@ -327,7 +472,7 @@ export class StageHost {
     const key = String(remoteId);
     let conn = this.connections.get(key);
     if (!conn) {
-      const replyTopic = `${topicRoot(this.sessionId)}/to-remote/${remoteId}`;
+      const replyTopic = `${this._root()}/to-remote/${remoteId}`;
       conn = {
         transport: 'mqtt',
         remoteId: key,
@@ -405,8 +550,18 @@ export class StageHost {
     const conn = this._ensureMqttRemote(remoteId, mqttClient, brokerIdx);
 
     if (msg.type === 'mqtt:hello') {
+      // A fresh hello means the phone restarted its connection cycle and dropped its WebRTC link; our side of that
+      // link can look "open" for ~30s (SCTP timeout) and would swallow the reply. Drop it and answer over MQTT.
+      if (conn.dc || conn.dcBulk || conn.pc) {
+        for (const ch of [conn.dc, conn.dcBulk]) { try { ch?.close(); } catch {} }
+        try { conn.pc?.close(); } catch {}
+        conn.dc = null; conn.dcBulk = null; conn.pc = null;
+      }
       conn.send({ type: 'mqtt:welcome', sessionId: this.sessionId, brokerIndex: brokerIdx });
-      this.onCommand?.({ type: 'remote:joined' }, conn);
+      // The same hello arrives once per broker the phone is racing on: sync the app state only once per round.
+      if (!msg._mid || !this._seen.check(msg._mid)) {
+        this.onCommand?.({ type: 'remote:joined' }, conn);
+      }
       return;
     }
 
@@ -435,7 +590,7 @@ export class StageHost {
       }
       const pc = new RTCPeerConnection(RTC_CONFIG);
       conn.pc = pc;
-      const replyTopic = `${topicRoot(this.sessionId)}/to-remote/${conn.remoteId}`;
+      const replyTopic = `${this._root()}/to-remote/${conn.remoteId}`;
 
       pc.onicecandidate = (ev) => {
         if (ev.candidate) {
@@ -496,15 +651,56 @@ export class StageHost {
   async _handleMessage(msg, conn) {
     if (!msg || typeof msg !== 'object') return;
 
+    // At-least-once delivery from the phone + dedupe here = every command takes effect exactly once,
+    // even when retried or delivered through several brokers/transports.
+    if (msg._mid) {
+      conn.send({ type: 'cmd:ack', mid: msg._mid });
+      if (this._seen.check(msg._mid)) return;
+    }
+
+    const replyState = (assetId, transfer) => {
+      if (!transfer) {
+        conn.send({ type: 'asset:state', assetId, known: false });
+        return;
+      }
+      const missing = [];
+      for (let i = 0; i < transfer.totalChunks; i++) if (!transfer.chunks[i]) missing.push(i);
+      conn.send({
+        type: 'asset:state',
+        assetId,
+        known: true,
+        total: transfer.totalChunks,
+        received: transfer.received,
+        missing: toRanges(missing).slice(0, 400),
+      });
+    };
+
     if (msg.type === 'asset:start') {
       const totalChunks = Math.max(0, Number(msg.totalChunks) || 0);
-      this.incomingTransfers.set(msg.assetId, {
-        mimeType: msg.mimeType || 'application/octet-stream',
-        totalChunks,
-        chunks: new Array(totalChunks),
-        received: 0,
-        retries: 0,
-      });
+      const totalBytes = Number(msg.totalBytes) || 0;
+      const existing = this.incomingTransfers.get(msg.assetId);
+      // Same asset + same shape = the phone is RESUMING after a reconnect: keep the chunks we already have.
+      if (existing && existing.totalChunks === totalChunks && existing.totalBytes === totalBytes) {
+        existing.lastAt = Date.now();
+      } else {
+        this.incomingTransfers.set(msg.assetId, {
+          mimeType: msg.mimeType || 'application/octet-stream',
+          totalChunks,
+          totalBytes,
+          chunks: new Array(totalChunks),
+          received: 0,
+          retries: 0,
+          lastAt: Date.now(),
+        });
+      }
+      replyState(msg.assetId, this.incomingTransfers.get(msg.assetId));
+      return;
+    }
+
+    if (msg.type === 'asset:probe') {
+      const t = this.incomingTransfers.get(msg.assetId);
+      if (t) t.lastAt = Date.now();
+      replyState(msg.assetId, t);
       return;
     }
 
@@ -515,6 +711,7 @@ export class StageHost {
       if (!Number.isInteger(idx) || idx < 0 || idx >= transfer.totalChunks) return;
       if (!transfer.chunks[idx]) transfer.received += 1;
       transfer.chunks[idx] = msg.b64 ? base64ToUint8Array(msg.b64) : msg.data;
+      transfer.lastAt = Date.now();
       return;
     }
 
@@ -525,21 +722,21 @@ export class StageHost {
 
     if (msg.type === 'asset:end') {
       const transfer = this.incomingTransfers.get(msg.assetId);
-      if (!transfer) return;
-
-      // Verify all chunks arrived (recovers cleanly from any dropped QoS-0 MQTT chunk!)
+      if (!transfer) {
+        replyState(msg.assetId, null); // start was lost or stage reloaded: phone restarts the handshake
+        return;
+      }
+      transfer.lastAt = Date.now();
       const missing = [];
       for (let i = 0; i < transfer.totalChunks; i++) {
         if (!transfer.chunks[i]) missing.push(i);
       }
-      if (missing.length > 0 && transfer.retries < 4) {
-        transfer.retries += 1;
-        conn.send({ type: 'asset:missing', assetId: msg.assetId, missing: missing.slice(0, 48) });
+      if (missing.length > 0) {
+        replyState(msg.assetId, transfer);
+        conn.send({ type: 'asset:missing', assetId: msg.assetId, missing: missing.slice(0, 48) }); // legacy phones
         return;
       }
-
       this.incomingTransfers.delete(msg.assetId);
-      if (missing.length > 0) return; // unrecoverable corrupted transfer; let remote retry cleanly
       const blob = new Blob(transfer.chunks, { type: transfer.mimeType });
       await this.onAssetReceived?.(msg.assetId, blob);
       conn.send({ type: 'asset:ready', assetId: msg.assetId });
@@ -558,7 +755,7 @@ export class StageHost {
   broadcast(payload) {
     // Send over local BroadcastChannel, active WebRTC DataChannels, and each distinct MQTT broker with active remotes
     const sentBrokers = new Set();
-    const bcastTopic = `${topicRoot(this.sessionId)}/broadcast`;
+    const bcastTopic = `${this._root()}/broadcast`;
     for (const conn of this.connections.values()) {
       try {
         if (conn.transport === 'bc') {
@@ -583,6 +780,9 @@ export class StageHost {
     for (const t of this._retryTimers.values()) clearTimeout(t);
     this._retryTimers.clear();
     clearInterval(this._pruneTimer);
+    clearInterval(this._hbTimer);
+    clearInterval(this._sweepTimer);
+    if (typeof window !== 'undefined') window.removeEventListener('pagehide', this._onPageHide);
     if (typeof window !== 'undefined') window.removeEventListener('online', this._onOnline);
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', this._onVisible);
     try { this.bc?.close(); } catch {}
@@ -607,8 +807,20 @@ export class StageHost {
  * - Dual WebRTC DataChannel acceleration + raw binary MQTT chunks with missing-chunk recovery
  */
 export class RemoteClient {
-  constructor(sessionId, { brokerIndex = 0, onStatusChange, onMessage }) {
+  constructor(sessionId, { brokerIndex = 0, secret = '', onStatusChange, onMessage }) {
     this.sessionId = sessionId.toUpperCase();
+    this.secret = normalizeSecret(secret);
+    this._sec = null;
+    this._secReady = this.secret
+      ? deriveSessionKeys(this.sessionId, this.secret).then((sec) => { this._sec = sec; return sec; })
+      : Promise.resolve(null);
+    this._pending = new Map();       // mid -> { payload, tries, first, nextAt } important commands awaiting an ack
+    this._cmdSeq = 0;
+    this._ackTimer = null;
+    this._brokerHealth = new Map();  // idx -> { fails, lastFailAt }
+    this._reconnectAttempt = 0;
+    this._probeStartTimers = [];
+    this._stateWaiters = new Map();  // assetId -> fn(asset:state)
     this.preferredBroker = Number.isInteger(Number(brokerIndex)) ? Number(brokerIndex) : 0;
     this.onStatusChange = onStatusChange;
     this.onMessage = onMessage;
@@ -647,7 +859,7 @@ export class RemoteClient {
       if (this.transport === 'bc' && this.bc) {
         this.bc.postMessage({ type: 'bc:bye', _fromRemote: true, _clientId: this.clientId });
       } else if (this.mqtt?.connected) {
-        this.mqtt.publish(`${topicRoot(this.sessionId)}/to-stage`, { type: 'mqtt:bye', _cid: this.clientId });
+        this.mqtt.publish(`${this._root()}/to-stage`, { type: 'mqtt:bye', _cid: this.clientId });
       }
     };
     this._onBeforeUnload = () => this._sendBye();
@@ -678,10 +890,17 @@ export class RemoteClient {
       document.addEventListener('visibilitychange', this._onVisible);
     }
 
+    this._ackTimer = setInterval(() => this._pumpPending(), 700);
     this._connect({ silent: false });
   }
 
+  _root() {
+    return `smctrl/v3/${this.sessionId}/${this._sec?.tag || 'x'}`;
+  }
+
   _closeAllProbes(exceptClient = null) {
+    this._probeStartTimers.forEach(clearTimeout);
+    this._probeStartTimers = [];
     for (const [idx, c] of this._probeClients.entries()) {
       if (c !== exceptClient) {
         try { c.close(); } catch {}
@@ -705,9 +924,10 @@ export class RemoteClient {
    */
   forceReconnect({ silent = false } = {}) {
     if (this.destroyed) return;
+    this._reconnectAttempt = 0;
     this._connectGen += 1;
     this._clearTimers();
-    this.abortBackgroundTransfer();
+    // NOTE: in-flight uploads are NOT aborted here: sendAsset waits for the new link and resumes from the stage's chunk list.
     this.connected = false;
     this.stageResponded = false;
     this.transport = null;
@@ -743,7 +963,7 @@ export class RemoteClient {
     // Send a quick ping (and silent state refresh if away > 12s) — only silently reconnect if no reply!
     clearTimeout(this._pongWatchTimer);
     const probeAt = now;
-    const toStage = `${topicRoot(this.sessionId)}/to-stage`;
+    const toStage = `${this._root()}/to-stage`;
     this.mqtt.publish(toStage, { type: 'mqtt:ping', _cid: this.clientId, ts: probeAt });
     if (hiddenMs > 12000) {
       // Refresh authoritative state from Stage silently while keeping the exact same connection
@@ -809,93 +1029,146 @@ export class RemoteClient {
     }, 65);
   }
 
+  /** Brokers ordered by health: last good broker first, recently failing brokers last. */
+  _brokerOrder() {
+    let last = this.preferredBroker;
+    try {
+      const saved = Number(localStorage.getItem(LAST_BROKER_KEY));
+      if (Number.isInteger(saved) && saved >= 0 && saved < RELAY_BROKERS.length) last = saved;
+    } catch {}
+    const now = Date.now();
+    const score = (idx) => {
+      const h = this._brokerHealth.get(idx);
+      const recentFails = h && now - h.lastFailAt < 90000 ? h.fails : 0;
+      return recentFails * 10 + (idx === last ? -100 : idx);
+    };
+    return RELAY_BROKERS.map((_, i) => i).sort((x, y) => score(x) - score(y));
+  }
+
+  _noteBrokerFail(idx) {
+    const h = this._brokerHealth.get(idx) || { fails: 0, lastFailAt: 0 };
+    h.fails += 1;
+    h.lastFailAt = Date.now();
+    this._brokerHealth.set(idx, h);
+  }
+
+  _scheduleReconnect(gen, silent, quick = false) {
+    clearTimeout(this._reconnectTimer);
+    const delay = quick && this._reconnectAttempt === 0 ? 700 : backoffDelay(this._reconnectAttempt, { base: 1200, cap: 20000 });
+    this._reconnectAttempt += 1;
+    dbg('remote: reconnect in', delay, 'ms (attempt', this._reconnectAttempt, ')');
+    this._reconnectTimer = setTimeout(() => this._connectMqttParallel(gen, silent), delay);
+  }
+
   _connectMqttParallel(gen, silent = false) {
     if (this.destroyed || gen !== this._connectGen || this.transport === 'bc') return;
+    if (!this.secret) {
+      this.onStatusChange?.('auth-required');
+      return;
+    }
+    if (!this._sec) {
+      this._secReady
+        .then(() => this._connectMqttParallel(gen, silent))
+        .catch(() => this.onStatusChange?.('error', { reason: 'crypto' }));
+      return;
+    }
+    dbg('remote: connecting, brokers order', this._brokerOrder().join(','), 'gen', gen);
     this._closeAllProbes();
     clearInterval(this._helloTimer);
+    clearTimeout(this._helloTimer);
 
-    const root = topicRoot(this.sessionId);
+    const root = this._root();
     const toStage = `${root}/to-stage`;
     const myTopics = [`${root}/to-remote/${this.clientId}`, `${root}/broadcast`];
     const wireNonce = Math.random().toString(36).slice(2, 6);
+    const order = this._brokerOrder();
     let failedCount = 0;
+    let helloSeq = 0;
+    const sendHello = (c) => c.publish(toStage, { type: 'mqtt:hello', _cid: this.clientId, _mid: `${this.clientId}:h${gen}.${helloSeq}` });
 
-    RELAY_BROKERS.forEach((url, idx) => {
-      const client = new MiniMqttClient(url, {
-        // Fresh wire suffix avoids broker duplicate-client kick while logical `_cid` stays constant!
-        clientId: `${this.clientId}_${idx}_${wireNonce}`,
-        topics: myTopics,
-        onMessage: (_topic, text) => this._onMqttText(text, client, idx, gen),
-        onClose: () => {
-          if (this.destroyed || gen !== this._connectGen || this.transport === 'bc') return;
-          if (this._probeClients.get(idx) === client) {
-            this._probeClients.delete(idx);
-          }
-          // If this was our locked active broker, reconnect silently if backgrounded or swiftly if foreground!
-          if (this.mqtt === client) {
-            this.mqtt = null;
-            this.connected = false;
-            this.stageResponded = false;
-            this._closeRtc();
-            clearInterval(this._pingTimer);
-            clearTimeout(this._pongWatchTimer);
-            const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-            if (!isHidden) {
-              clearTimeout(this._silentWarnTimer);
-              this._silentWarnTimer = setTimeout(() => {
-                if (!this.destroyed && gen === this._connectGen && !this.connected) {
-                  this.onStatusChange?.('reconnecting', { reason: 'socket-closed' });
-                }
-              }, 2200);
+    order.forEach((idx, pos) => {
+      const url = RELAY_BROKERS[idx];
+      // Best broker starts immediately, the rest join staggered (saves sockets/battery when the first works).
+      const startDelay = pos === 0 ? 0 : pos * 350;
+      const startTimer = setTimeout(() => {
+        if (this.destroyed || gen !== this._connectGen || this.transport === 'bc' || this.stageResponded) return;
+        const client = new SecureMqttClient(url, {
+          // Fresh wire suffix avoids broker duplicate-client kick while logical `_cid` stays constant!
+          clientId: `${this.clientId}_${idx}_${wireNonce}`,
+          topics: myTopics,
+          onMessage: (_topic, text) => text && this._onMqttText(text, client, idx, gen),
+          onClose: () => {
+            if (this.destroyed || gen !== this._connectGen || this.transport === 'bc') return;
+            if (this._probeClients.get(idx) === client) {
+              this._probeClients.delete(idx);
             }
-            clearTimeout(this._reconnectTimer);
-            this._reconnectTimer = setTimeout(() => this._connectMqttParallel(gen, true), isHidden ? 2000 : 800);
-          }
-        },
-      });
+            // If this was our locked active broker, fail over: reconnect (best broker first) with backoff.
+            dbg('remote: socket closed, broker', idx, 'locked=', this.mqtt === client);
+            if (this.mqtt === client) {
+              this._noteBrokerFail(idx);
+              this.mqtt = null;
+              this.connected = false;
+              this.stageResponded = false;
+              this._closeRtc();
+              clearInterval(this._pingTimer);
+              clearTimeout(this._pongWatchTimer);
+              const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+              if (!isHidden) {
+                clearTimeout(this._silentWarnTimer);
+                this._silentWarnTimer = setTimeout(() => {
+                  if (!this.destroyed && gen === this._connectGen && !this.connected) {
+                    this.onStatusChange?.('reconnecting', { reason: 'socket-closed' });
+                  }
+                }, 2200);
+              }
+              this._scheduleReconnect(gen, true, true);
+            }
+          },
+        }, this._sec);
 
-      this._probeClients.set(idx, client);
+        this._probeClients.set(idx, client);
 
-      client
-        .connect(5500)
-        .then(() => {
-          if (this.destroyed || gen !== this._connectGen || this.transport === 'bc' || this.stageResponded) {
-            if (this.mqtt !== client) client.close();
-            return;
-          }
-          client.publish(toStage, { type: 'mqtt:hello', _cid: this.clientId });
-        })
-        .catch(() => {
-          try { client.close(); } catch {}
-          if (this._probeClients.get(idx) === client) this._probeClients.delete(idx);
-          failedCount += 1;
-          if (
-            failedCount >= RELAY_BROKERS.length &&
-            !this.stageResponded &&
-            !this.destroyed &&
-            gen === this._connectGen &&
-            this.transport !== 'bc'
-          ) {
-            this.connected = false;
-            if (!silent) this.onStatusChange?.('reconnecting', { reason: 'network' });
-            clearTimeout(this._reconnectTimer);
-            this._reconnectTimer = setTimeout(() => this._connectMqttParallel(gen, false), 2200);
-          }
-        });
+        client
+          .connect(5500)
+          .then(() => {
+            if (this.destroyed || gen !== this._connectGen || this.transport === 'bc' || this.stageResponded) {
+              if (this.mqtt !== client) client.close();
+              return;
+            }
+            dbg('remote: broker', idx, 'open, hello sent');
+            sendHello(client);
+          })
+          .catch(() => {
+            try { client.close(); } catch {}
+            this._noteBrokerFail(idx);
+            if (this._probeClients.get(idx) === client) this._probeClients.delete(idx);
+            failedCount += 1;
+            if (
+              failedCount >= RELAY_BROKERS.length &&
+              !this.stageResponded &&
+              !this.destroyed &&
+              gen === this._connectGen &&
+              this.transport !== 'bc'
+            ) {
+              this.connected = false;
+              if (!silent) this.onStatusChange?.('reconnecting', { reason: 'network' });
+              this._scheduleReconnect(gen, false);
+            }
+          });
+      }, startDelay);
+      this._probeStartTimers.push(startTimer);
     });
 
-    // Keep retrying `mqtt:hello` across all connected brokers until Stage responds on ANY of them
+    // Keep sending `mqtt:hello` on every connected broker until Stage answers on ANY of them (gentle slow-down).
     let helloTicks = 0;
-    this._helloTimer = setInterval(() => {
-      if (this.destroyed || gen !== this._connectGen || this.stageResponded || this.transport === 'bc') {
-        clearInterval(this._helloTimer);
-        return;
-      }
+    const helloLoop = () => {
+      if (this.destroyed || gen !== this._connectGen || this.stageResponded || this.transport === 'bc') return;
       helloTicks += 1;
+      helloSeq += 1;
       let sentAny = false;
       for (const c of this._probeClients.values()) {
         if (c.connected) {
-          c.publish(toStage, { type: 'mqtt:hello', _cid: this.clientId });
+          sendHello(c);
           sentAny = true;
         }
       }
@@ -903,10 +1176,12 @@ export class RemoteClient {
         this.onStatusChange?.('reconnecting', { reason: 'peer-unavailable' });
       }
       if (helloTicks >= 8 && !sentAny) {
-        clearInterval(this._helloTimer);
         this._connectMqttParallel(gen, false);
+        return;
       }
-    }, 1500);
+      this._helloTimer = setTimeout(helloLoop, Math.min(1500 * 1.12 ** helloTicks, 7000));
+    };
+    this._helloTimer = setTimeout(helloLoop, 1500);
   }
 
   async _onMqttText(text, sourceClient, brokerIdx, gen) {
@@ -921,6 +1196,7 @@ export class RemoteClient {
     this._lastStageActivity = Date.now();
 
     if (msg.type === 'mqtt:welcome') {
+      dbg('remote: welcome via broker', brokerIdx);
       if (this.stageResponded && this.mqtt && this.mqtt !== sourceClient) {
         try { sourceClient.close(); } catch {}
         return;
@@ -936,10 +1212,15 @@ export class RemoteClient {
       this.connected = true;
       this._closeAllProbes(sourceClient);
 
+      this._reconnectAttempt = 0;
+      this._brokerHealth.delete(brokerIdx);
+      try { localStorage.setItem(LAST_BROKER_KEY, String(brokerIdx)); } catch {}
+
       if (!wasConnected) {
         this.onStatusChange?.('connected', { transport: 'wss', brokerIndex: brokerIdx });
         this._startHeartbeat(gen);
         this._tryUpgradeWebRtc();
+        this._pumpPending(true); // resend commands that were waiting for the reconnect
       }
       return;
     }
@@ -971,12 +1252,14 @@ export class RemoteClient {
         this.forceReconnect({ silent: true });
         return;
       }
-      if (now - this._resumedAt > 6000 && now - this._lastStageActivity > 42000) {
+      // The stage beacons every 6s and answers pings: 16s of total silence means it (or our path) is gone.
+      if (now - this._resumedAt > 5000 && now - this._lastStageActivity > 16000) {
+        this.onStatusChange?.('reconnecting', { reason: 'peer-unavailable' });
         this.forceReconnect({ silent: true });
         return;
       }
-      this.mqtt.publish(`${topicRoot(this.sessionId)}/to-stage`, { type: 'mqtt:ping', _cid: this.clientId, ts: now });
-    }, 15000);
+      this.mqtt.publish(`${this._root()}/to-stage`, { type: 'mqtt:ping', _cid: this.clientId, ts: now });
+    }, 5000);
   }
 
   async _tryUpgradeWebRtc() {
@@ -985,7 +1268,7 @@ export class RemoteClient {
       this._closeRtc();
       const pc = new RTCPeerConnection(RTC_CONFIG);
       this.pc = pc;
-      const toStage = `${topicRoot(this.sessionId)}/to-stage`;
+      const toStage = `${this._root()}/to-stage`;
 
       // Dedicated control channel (zero head-of-line blocking!)
       const dc = pc.createDataChannel('stage', { ordered: true });
@@ -1040,6 +1323,19 @@ export class RemoteClient {
 
   _handleIncoming(msg) {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'cmd:ack') {
+      this._pending.delete(msg.mid);
+      return;
+    }
+    if (msg.type === 'asset:state' && msg.assetId) {
+      this._stateWaiters.get(msg.assetId)?.(msg);
+    }
+    if (msg.type === 'stage:offline' && this.transport === 'mqtt') {
+      // Stage tab is closing/reloading: show it immediately and keep trying to find it again.
+      this.onStatusChange?.('reconnecting', { reason: 'peer-unavailable' });
+      this.forceReconnect({ silent: true });
+      return;
+    }
     if (msg.type === 'asset:ready' && msg.assetId) {
       this.pendingMissingHandlers.delete(msg.assetId);
       const resolvers = this.pendingAssetResolvers.get(msg.assetId);
@@ -1077,11 +1373,28 @@ export class RemoteClient {
     bg.aborted = true;
   }
 
+  /**
+   * Send a message to the stage. Important commands (see commandNeedsAck) get a message id, are retried until the
+   * stage acknowledges them, and are queued (for up to CMD_TTL_MS) while the link is down, then flushed on reconnect.
+   * The stage de-duplicates by id, so retries can never run a command twice.
+   */
   send(payload, { isBackground = false } = {}) {
-    if (!this.connected) return false;
     if (!isBackground && payload?.type && !String(payload.type).startsWith('asset:')) {
       this.noteUserActivity();
     }
+    if (commandNeedsAck(payload) && !payload._mid) {
+      const mid = `${this.clientId}:c${Date.now().toString(36)}${(this._cmdSeq++).toString(36)}`;
+      const full = { ...payload, _mid: mid, _seq: this._cmdSeq };
+      this._pending.set(mid, { payload: full, tries: 1, first: Date.now(), nextAt: Date.now() + 1400 });
+      if (this.connected) this._sendRaw(full);
+      return true;
+    }
+    if (!this.connected) return false;
+    return this._sendRaw(payload);
+  }
+
+  _sendRaw(payload) {
+    if (!this.connected) return false;
     if (this.transport === 'bc' && this.bc) {
       this.bc.postMessage({ ...payload, _fromRemote: true, _clientId: this.clientId });
       return true;
@@ -1095,9 +1408,27 @@ export class RemoteClient {
       }
     }
     if (this.mqtt?.connected) {
-      return this.mqtt.publish(`${topicRoot(this.sessionId)}/to-stage`, { ...payload, _cid: this.clientId });
+      return this.mqtt.publish(`${this._root()}/to-stage`, { ...payload, _cid: this.clientId });
     }
     return false;
+  }
+
+  _pumpPending(flushNow = false) {
+    if (this._pending.size === 0) return;
+    const now = Date.now();
+    for (const [mid, p] of this._pending.entries()) {
+      if (now - p.first > CMD_TTL_MS) {
+        this._pending.delete(mid);
+        this.onStatusChange?.('cmd-failed', { type: p.payload.type });
+        continue;
+      }
+      if (!this.connected) continue;
+      if (flushNow || now >= p.nextAt) {
+        p.tries += 1;
+        p.nextAt = now + Math.min(4000, 1400 * 1.5 ** (p.tries - 1));
+        this._sendRaw(p.payload);
+      }
+    }
   }
 
   async _waitBackpressure(channel, highWater = HIGH_WATER_MARK) {
@@ -1173,108 +1504,166 @@ export class RemoteClient {
       const buf = await blob.arrayBuffer();
       if (bgState?.aborted && !bgState.promoted) return false;
 
-      const rtcChannel =
+      const rtcOpen = () =>
         this.dcBulk && this.dcBulk.readyState === 'open'
           ? this.dcBulk
           : this.dc && this.dc.readyState === 'open'
           ? this.dc
           : null;
-      const useRtc = Boolean(rtcChannel);
-      const chunkSize = useRtc ? CHUNK_SIZE : isEffectivelyUrgent() ? WSS_CHUNK_SIZE : BG_WSS_CHUNK_SIZE;
+      const chunkSize = rtcOpen() ? CHUNK_SIZE : isEffectivelyUrgent() ? WSS_CHUNK_SIZE : BG_WSS_CHUNK_SIZE;
       const { chunks, totalChunks, totalBytes } = splitBufferIntoChunks(buf, chunkSize);
-      const toStageTopic = `${topicRoot(this.sessionId)}/to-stage`;
-
-      const sendAssetMeta = (metaObj) => {
-        if (useRtc && rtcChannel.readyState === 'open') {
-          try {
-            rtcChannel.send(JSON.stringify(metaObj));
-            return true;
-          } catch {}
-        }
-        return this.send(metaObj, { isBackground: !isEffectivelyUrgent() });
-      };
-
-      const sendSingleChunk = async (idx) => {
-        const hw = isEffectivelyUrgent() ? HIGH_WATER_MARK : BG_HIGH_WATER_MARK;
-        if (useRtc && rtcChannel.readyState === 'open') {
-          await this._waitBackpressure(rtcChannel, hw);
-          const frame = packBinaryChunkFrame({ type: 'asset:chunk', assetId, index: idx }, chunks[idx]);
-          rtcChannel.send(frame.buffer);
-        } else {
-          if (!this.mqtt?.connected) throw new Error('החיבור למסך הבמה נותק במהלך ההעברה');
-          await this._waitBackpressure(this.mqtt, hw);
-          const frame = packBinaryChunkFrame(
-            { type: 'asset:chunk', _cid: this.clientId, assetId, index: idx },
-            chunks[idx]
-          );
-          this.mqtt.publishBinary(toStageTopic, frame);
-        }
-      };
-
-      sendAssetMeta({
+      const toStageTopic = `${this._root()}/to-stage`;
+      const startMsg = {
         type: 'asset:start',
         assetId,
         mimeType: blob.type || 'application/octet-stream',
         totalChunks,
         totalBytes,
-      });
+      };
+      const abortedBg = () => Boolean(bgState?.aborted && !bgState.promoted);
+      let lastProgressAt = Date.now();
+      const touch = () => { lastProgressAt = Date.now(); };
+      const idleExpired = () => Date.now() - lastProgressAt > TRANSFER_IDLE_TIMEOUT_MS;
+      const failDisconnected = () => new Error('החיבור למסך הבמה נותק במהלך ההעברה');
 
+      // Control messages ride the same channel as the chunks so "end" can never overtake them.
+      const sendCtl = (obj) => {
+        const ch = rtcOpen();
+        if (ch) {
+          try { ch.send(JSON.stringify(obj)); return true; } catch {}
+        }
+        return this.send(obj, { isBackground: !isEffectivelyUrgent() });
+      };
+
+      // Survive reconnects: wait (bounded) for the link to come back instead of failing the whole upload.
+      const waitConnected = async () => {
+        const t0 = Date.now();
+        while (!this.connected) {
+          if (this.destroyed || abortedBg() || Date.now() - t0 > TRANSFER_IDLE_TIMEOUT_MS) throw failDisconnected();
+          await sleep(250);
+        }
+        touch();
+      };
+
+      const rpc = async (obj, tries = 5, waitMs = 2500) => {
+        for (let t = 0; t < tries; t++) {
+          await waitConnected();
+          const reply = await new Promise((resolve) => {
+            const timer = setTimeout(() => { this._stateWaiters.delete(assetId); resolve(null); }, waitMs);
+            this._stateWaiters.set(assetId, (m) => { clearTimeout(timer); this._stateWaiters.delete(assetId); resolve(m); });
+            sendCtl(obj);
+          });
+          if (reply) { touch(); return reply; }
+          if (abortedBg()) return null;
+        }
+        return null;
+      };
+
+      // Wait for asset:ready OR an asset:state (missing chunks / unknown transfer) after sending "end".
+      const endRound = () =>
+        new Promise((resolve) => {
+          let done = false;
+          let readyFn = null;
+          const finish = (v) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            this._stateWaiters.delete(assetId);
+            const cur = this.pendingAssetResolvers.get(assetId);
+            if (cur && readyFn) {
+              const next = cur.filter((f) => f !== readyFn);
+              if (next.length) this.pendingAssetResolvers.set(assetId, next);
+              else this.pendingAssetResolvers.delete(assetId);
+            }
+            resolve(v);
+          };
+          const timer = setTimeout(() => finish(null), 6000);
+          readyFn = () => finish('ready');
+          this.pendingAssetResolvers.set(assetId, [...(this.pendingAssetResolvers.get(assetId) || []), readyFn]);
+          this._stateWaiters.set(assetId, (m) => finish(m));
+          sendCtl({ type: 'asset:end', assetId });
+        });
+
+      const sendSingleChunk = async (idx) => {
+        const hw = isEffectivelyUrgent() ? HIGH_WATER_MARK : BG_HIGH_WATER_MARK;
+        const ch = rtcOpen();
+        if (ch) {
+          await this._waitBackpressure(ch, hw);
+          const frame = packBinaryChunkFrame({ type: 'asset:chunk', assetId, index: idx }, chunks[idx]);
+          ch.send(frame.buffer);
+        } else {
+          if (!this.mqtt?.connected) throw failDisconnected();
+          await this._waitBackpressure(this.mqtt, hw);
+          const frame = packBinaryChunkFrame({ type: 'asset:chunk', _cid: this.clientId, assetId, index: idx }, chunks[idx]);
+          this.mqtt.publishBinary(toStageTopic, frame);
+        }
+      };
+
+      let state = await rpc(startMsg);
+      if (!state) throw new Error('מסך הבמה לא ענה להתחלת ההעברה');
       notifyProgress(2);
 
-      for (let i = 0; i < totalChunks; i++) {
-        if (!this.connected) throw new Error('החיבור למסך הבמה נותק במהלך ההעברה');
-
-        if (!isEffectivelyUrgent()) {
-          if (bgState?.aborted) {
-            sendAssetMeta({ type: 'asset:cancel', assetId });
-            return false;
-          }
-          while (this.isUserBusy() && this.connected && !bgState?.aborted && !bgState?.promoted) {
-            await new Promise((r) => setTimeout(r, 65));
-          }
-          if (!this.connected) return false;
-          if (bgState?.aborted && !bgState.promoted) {
-            sendAssetMeta({ type: 'asset:cancel', assetId });
-            return false;
-          }
+      let rounds = 0;
+      for (;;) {
+        if (abortedBg()) {
+          sendCtl({ type: 'asset:cancel', assetId });
+          return false;
         }
-
-        await sendSingleChunk(i);
-
-        // Broker-safe pacing + main-thread yield so public MQTT brokers never disconnect AND UI stays 60fps!
-        if (!useRtc && i < totalChunks - 1) {
-          const delay = isEffectivelyUrgent() ? URGENT_WSS_CHUNK_DELAY_MS : BG_IDLE_CHUNK_DELAY_MS;
-          await new Promise((r) => setTimeout(r, delay));
-        } else if (i % 2 === 1 && i < totalChunks - 1) {
-          await new Promise((r) => setTimeout(r, 0));
-        }
-
-        notifyProgress(((i + 1) / totalChunks) * 96);
-      }
-
-      if (bgState?.aborted && !bgState.promoted) {
-        sendAssetMeta({ type: 'asset:cancel', assetId });
-        return false;
-      }
-
-      // Register missing-chunk retransmit handler before sending asset:end
-      this.pendingMissingHandlers.set(assetId, async (missingIndices) => {
-        if (!this.connected) return;
-        for (const mIdx of missingIndices) {
-          if (!this.connected || mIdx < 0 || mIdx >= totalChunks) break;
+        let missing = state.known === false ? chunks.map((_, i) => i) : fromRanges(state.missing, totalChunks);
+        for (let n = 0; n < missing.length; n++) {
+          if (!isEffectivelyUrgent()) {
+            while (this.isUserBusy() && this.connected && !bgState?.aborted && !bgState?.promoted) {
+              await sleep(65);
+            }
+            if (abortedBg()) {
+              sendCtl({ type: 'asset:cancel', assetId });
+              return false;
+            }
+          }
+          if (!this.connected) {
+            // Link dropped mid-upload: wait for the reconnect, ask the stage what it already has, continue from there.
+            await waitConnected();
+            state = await rpc(startMsg);
+            if (!state) throw failDisconnected();
+            missing = fromRanges(state.missing, totalChunks);
+            n = -1;
+            continue;
+          }
           try {
-            await sendSingleChunk(mIdx);
-            if (!useRtc) await new Promise((r) => setTimeout(r, URGENT_WSS_CHUNK_DELAY_MS));
-          } catch {
-            return;
+            await sendSingleChunk(missing[n]);
+          } catch (err) {
+            if (this.connected) throw err;
+            n -= 1; // retry this chunk after the reconnect handling above
+            await sleep(100);
+            continue;
           }
+          touch();
+          // Broker-safe pacing + main-thread yield so public MQTT brokers never disconnect AND UI stays 60fps!
+          if (!rtcOpen() && n < missing.length - 1) {
+            await sleep(isEffectivelyUrgent() ? URGENT_WSS_CHUNK_DELAY_MS : BG_IDLE_CHUNK_DELAY_MS);
+          } else if (n % 2 === 1 && n < missing.length - 1) {
+            await sleep(0);
+          }
+          notifyProgress(((totalChunks - missing.length + n + 1) / totalChunks) * 96);
         }
-        sendAssetMeta({ type: 'asset:end', assetId });
-      });
 
-      const readyPromise = makeReadyPromise();
-      sendAssetMeta({ type: 'asset:end', assetId });
-      await readyPromise;
+        if (abortedBg()) {
+          sendCtl({ type: 'asset:cancel', assetId });
+          return false;
+        }
+        await waitConnected();
+        const res = await endRound();
+        if (res === 'ready') break;
+        if (res && res.type === 'asset:state') {
+          state = res.known === false ? await rpc(startMsg) : res;
+          if (!state) throw failDisconnected();
+          continue;
+        }
+        // No answer: probe (also detects a stage that reloaded and forgot the transfer).
+        if (idleExpired() || ++rounds > 60) throw new Error('תם הזמן להעברת הקובץ למסך');
+        const probed = await rpc({ type: 'asset:probe', assetId }, 2, 2500);
+        if (probed) state = probed.known === false ? await rpc(startMsg) : probed;
+      }
       notifyProgress(100);
       return true;
     })().finally(() => {
@@ -1292,6 +1681,8 @@ export class RemoteClient {
     this.destroyed = true;
     this._connectGen += 1;
     this._clearTimers();
+    clearInterval(this._ackTimer);
+    this._pending.clear();
     if (typeof window !== 'undefined') {
       window.removeEventListener('beforeunload', this._onBeforeUnload);
       window.removeEventListener('pagehide', this._onPageHide);

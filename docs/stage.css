@@ -358,7 +358,7 @@ body.cursor-hidden * {
 }
 
 .qr-code {
-  font-size: 26px;
+  font-size: 19px;
   font-weight: 700;
   letter-spacing: 0.14em;
   color: var(--st-ink);
@@ -594,4 +594,27 @@ body.cursor-hidden * {
 
 body.cursor-hidden .links-drawer.open {
   cursor: default;
+}
+
+.qr-rotate {
+  margin-top: 6px;
+  align-self: flex-start;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--st-muted);
+  background: transparent;
+  border: 1px solid currentColor;
+  border-radius: 8px;
+  padding: 3px 10px;
+  cursor: pointer;
+  opacity: 0.8;
+}
+.qr-rotate:hover { opacity: 1; }
+.qr-rotate.armed {
+  /* state is conveyed by the warning sign + wording + heavier border, not by colour alone */
+  opacity: 1;
+  font-weight: 800;
+  border-width: 2px;
+  color: var(--st-ink);
 }

@@ -1,4 +1,5 @@
 import { StageHost, makeSessionCode } from './p2p.js';
+import { makeSessionSecret, formatFullCode } from './secure-channel.js';
 import { putBlob, getObjectUrl, listBlobIds, deleteBlob, clearAllData } from './db.js';
 import { classifyUrl, youtubeEmbedUrl, isFrameBlockedHost, loadStageLinks, saveStageLinks, applyLinksOp } from './links.js';
 import { createLinksPanel } from './links-ui.js';
@@ -22,6 +23,7 @@ const qrImage = document.getElementById('qrImage');
 const qrCodeText = document.getElementById('qrCodeText');
 const qrUrlText = document.getElementById('qrUrlText');
 const qrStatusPill = document.getElementById('qrStatusPill');
+const qrRotateBtn = document.getElementById('qrRotateBtn');
 const unlockBanner = document.getElementById('unlockBanner');
 const qrMiniBtn = document.getElementById('qrMiniBtn');
 const qrCard = document.getElementById('qrCard');
@@ -64,6 +66,9 @@ let videoStopTimer = null;
 let linkClearTimer = null;
 let cursorHideTimer = null;
 let host = null;
+let stageSecret = '';
+let stateRev = 0;  // bumps on every broadcast state change; phones compare it with the heartbeat and resync if behind
+let linksRev = 0;
 let currentLinkUrl = null;
 let qrCollapseTimer = null;
 
@@ -105,22 +110,27 @@ const state = {
   },
 };
 
-function getSessionId() {
-  const params = new URLSearchParams(window.location.search);
-  const fromUrl = params.get('session');
-  if (fromUrl) {
-    const clean = fromUrl.trim().toUpperCase();
-    try { localStorage.setItem('static_stage_session', clean); } catch {}
-    return clean;
-  }
+const PAIR_KEY = 'smc_stage_pair';
+
+/**
+ * Session identity = 6-char code (kept across reloads, as before) + a random secret that is part of the QR link
+ * and the key of the encrypted channel. Rotating ("קוד חדש") replaces both.
+ */
+function loadStagePair({ forceNew = false } = {}) {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(PAIR_KEY) || 'null'); } catch {}
+  let legacy = '';
+  try { legacy = localStorage.getItem('static_stage_session') || sessionStorage.getItem('static_stage_session') || ''; } catch {}
+  const fromUrl = forceNew ? '' : (new URLSearchParams(window.location.search).get('session') || '').trim().toUpperCase();
+  let id = forceNew ? '' : fromUrl || (saved?.id || legacy || '').trim().toUpperCase();
+  let secret = !forceNew && saved && saved.id === id && typeof saved.secret === 'string' ? saved.secret : '';
+  if (!/^[A-Z0-9]{6}$/.test(id)) id = makeSessionCode();
+  if (!secret) secret = makeSessionSecret();
   try {
-    const saved = localStorage.getItem('static_stage_session') || sessionStorage.getItem('static_stage_session');
-    if (saved) return saved.trim().toUpperCase();
+    localStorage.setItem(PAIR_KEY, JSON.stringify({ id, secret }));
+    localStorage.setItem('static_stage_session', id);
   } catch {}
-  const fresh = makeSessionCode();
-  try { localStorage.setItem('static_stage_session', fresh); } catch {}
-  try { sessionStorage.setItem('static_stage_session', fresh); } catch {}
-  return fresh;
+  return { id, secret };
 }
 
 function renderQrCode(remoteUrl) {
@@ -132,10 +142,12 @@ function renderQrCode(remoteUrl) {
 }
 
 function broadcastState(targetConn = null) {
+  if (!targetConn) stateRev += 1;
   const payload = {
     type: 'state:sync',
     state: {
       ...state,
+      rev: stateRev,
       cachedAssetIds: Array.from(cachedAssetIds),
     },
   };
@@ -961,12 +973,21 @@ async function openLink(msg) {
   broadcastState();
 }
 
+function linksPayload() {
+  return { type: 'links:sync', links: linksStore.links, lrev: linksRev };
+}
+
+function broadcastLinks() {
+  linksRev += 1;
+  host?.broadcast(linksPayload());
+}
+
 function applyLinksOpAndBroadcast(op) {
   if (applyLinksOp(linksStore, op)) {
     saveStageLinks(linksStore);
     linksPanel.render();
   }
-  host?.broadcast({ type: 'links:sync', links: linksStore.links });
+  broadcastLinks();
 }
 
 const linksPanel = createLinksPanel(stageLinksRoot, {
@@ -1167,7 +1188,13 @@ async function handleCommand(msg, conn) {
   switch (msg.type) {
     case 'remote:joined':
       broadcastState(conn);
-      conn?.send({ type: 'links:sync', links: linksStore.links });
+      conn?.send(linksPayload());
+      break;
+
+    case 'remote:resync':
+      // Phone noticed (via heartbeat revisions) that it missed an update.
+      broadcastState(conn);
+      conn?.send(linksPayload());
       break;
 
     case 'remote:toggle-qr':
@@ -1214,7 +1241,7 @@ async function handleCommand(msg, conn) {
       break;
 
     case 'remote:links-request':
-      conn?.send({ type: 'links:sync', links: linksStore.links });
+      conn?.send(linksPayload());
       break;
 
     case 'remote:clear-visual':
@@ -1309,7 +1336,7 @@ async function handleCommand(msg, conn) {
       cachedAssetIds.clear();
       await clearAllData().catch(() => {});
       await setMasterBackground(null);
-      host?.broadcast({ type: 'links:sync', links: linksStore.links });
+      broadcastLinks();
       broadcastState();
       break;
     }
@@ -1477,34 +1504,50 @@ async function init() {
     await setMasterBackground(savedBg);
   }
 
-  state.sessionId = getSessionId();
+  const pair = loadStagePair();
+  state.sessionId = pair.id;
+  stageSecret = pair.secret;
+  syncUrlSession();
+  updateQr(0);
+  startHost();
+}
+
+function syncUrlSession() {
   const url = new URL(window.location.href);
   if (url.searchParams.get('session') !== state.sessionId) {
     url.searchParams.set('session', state.sessionId);
     window.history.replaceState({}, '', url.toString());
   }
+}
 
-  function updateQrWithBroker(brokerIndex = 0) {
-    const remoteUrl = new URL(
-      `./remote.html?session=${encodeURIComponent(state.sessionId)}&b=${brokerIndex}`,
-      window.location.href
-    ).href;
-    const shortDisplay = `${window.location.host}${new URL('./remote.html', window.location.href).pathname}`;
-    qrCodeText.textContent = state.sessionId;
-    qrUrlText.textContent = shortDisplay;
-    renderQrCode(remoteUrl);
-  }
-  updateQrWithBroker(0);
+function updateQr(brokerIndex = 0) {
+  // The secret rides in the URL #fragment: never sent to any server, never in a Referer header.
+  const remoteUrl = new URL(
+    `./remote.html?session=${encodeURIComponent(state.sessionId)}&b=${brokerIndex}#k=${encodeURIComponent(stageSecret)}`,
+    window.location.href
+  ).href;
+  const shortDisplay = `${window.location.host}${new URL('./remote.html', window.location.href).pathname}`;
+  qrCodeText.textContent = formatFullCode(state.sessionId, stageSecret);
+  qrUrlText.textContent = shortDisplay;
+  renderQrCode(remoteUrl);
+}
 
+function startHost() {
   host = new StageHost(state.sessionId, {
+    secret: stageSecret,
+    getHeartbeat: () => ({ rev: stateRev, lrev: linksRev }),
     onStatusChange: (status, info) => {
       if (status === 'ready') {
-        if (typeof info?.brokerIndex === 'number') updateQrWithBroker(info.brokerIndex);
+        if (typeof info?.brokerIndex === 'number') updateQr(info.brokerIndex);
         if (state.remoteCount === 0) {
           qrStatusPill.textContent = 'מוכן — סרקו לחיבור השלט';
+        } else {
+          qrStatusPill.textContent = state.remoteCount === 1 ? '● שלט מחובר' : `● ${state.remoteCount} שלטים מחוברים`;
         }
       } else if (status === 'reconnecting') {
         qrStatusPill.textContent = 'מתחבר מחדש...';
+      } else if (status === 'error') {
+        qrStatusPill.textContent = 'שגיאת הצפנה — פתחו דרך https';
       }
     },
     onRemoteCountChange: (count) => {
@@ -1530,5 +1573,42 @@ async function init() {
     onCommand: handleCommand,
   });
 }
+
+// --- New session ("קוד חדש"): new 6-char code + new secret; the old QR/phones stop working. Two taps to avoid accidents. ---
+let rotateArmTimer = null;
+function disarmRotate() {
+  clearTimeout(rotateArmTimer);
+  qrRotateBtn.classList.remove('armed');
+  qrRotateBtn.textContent = 'קוד חדש';
+}
+async function rotateSession() {
+  disarmRotate();
+  host?.broadcast({ type: 'stage:session-ended' });
+  await new Promise((r) => setTimeout(r, 600)); // let the notice leave before the old channel is torn down
+  try { host?.destroy(); } catch {}
+  host = null;
+  const pair = loadStagePair({ forceNew: true });
+  state.sessionId = pair.id;
+  stageSecret = pair.secret;
+  state.remoteCount = 0;
+  qrStatusPill.textContent = 'מוכן — סרקו לחיבור השלט';
+  qrStatusPill.classList.remove('paired');
+  syncUrlSession();
+  updateQr(0);
+  setQrCollapsed(false);
+  qrOverlay.classList.add('visible');
+  state.showQr = true;
+  startHost();
+}
+qrRotateBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  if (!qrRotateBtn.classList.contains('armed')) {
+    qrRotateBtn.classList.add('armed');
+    qrRotateBtn.textContent = '⚠ לחצו שוב: ינתקו כל השלטים';
+    rotateArmTimer = setTimeout(disarmRotate, 6000);
+    return;
+  }
+  rotateSession();
+});
 
 init();

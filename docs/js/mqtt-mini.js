@@ -136,6 +136,7 @@ export class MiniMqttClient {
     this.closed = false;
     this._rxBuf = new Uint8Array(0);
     this._pingTimer = null;
+    this.lastRx = 0; // ms timestamp of the last packet received (zombie-socket detection)
     this._packetId = 1;
   }
 
@@ -175,6 +176,7 @@ export class MiniMqttClient {
       this.ws.onmessage = (ev) => {
         const chunk = ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : new Uint8Array(0);
         if (chunk.length === 0) return;
+        this.lastRx = Date.now();
         const buf = this._rxBuf.length === 0 ? chunk : concatBytes(this._rxBuf, chunk);
         const { packets, remaining } = parsePackets(buf);
         this._rxBuf = remaining.length > 0 ? remaining.slice() : new Uint8Array(0);
@@ -187,11 +189,16 @@ export class MiniMqttClient {
               return;
             }
             this.connected = true;
+            this.lastRx = Date.now();
             this._pingTimer = setInterval(() => {
-              if (this.connected && this.ws?.readyState === 1) {
-                try { this.ws.send(buildPingReqPacket()); } catch {}
+              if (!this.connected || this.ws?.readyState !== 1) return;
+              // Zombie socket (NAT/proxy dropped it silently): no packet at all for 3 ping periods -> reset it.
+              if (Date.now() - this.lastRx > 62000) {
+                try { this.ws.close(); } catch {}
+                return;
               }
-            }, 25000);
+              try { this.ws.send(buildPingReqPacket()); } catch {}
+            }, 20000);
             if (this.topics.length) {
               this.ws.send(buildSubscribePacket(this._packetId++, this.topics));
             } else {
@@ -202,8 +209,8 @@ export class MiniMqttClient {
             this.onOpen?.();
             done(true);
           } else if (pkt.type === 'publish') {
-            // Fast binary path: skip UTF-8 decoding when payload starts with binary frame magic 0x01
-            if (pkt.payload.length > 0 && pkt.payload[0] === 0x01) {
+            // Fast binary path: skip UTF-8 decoding for binary chunk frames (0x01) and encrypted frames (0x02)
+            if (pkt.payload.length > 0 && (pkt.payload[0] === 0x01 || pkt.payload[0] === 0x02)) {
               this.onMessage?.(pkt.topic, null, pkt.payload);
             } else {
               try {

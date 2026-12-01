@@ -11,6 +11,7 @@ import {
 } from './db.js';
 import { convertPresentationFile, createThumbnailBlob, optimizeImageForStage } from './client-converter.js';
 import { RemoteClient } from './p2p.js';
+import { parsePairInput } from './secure-channel.js';
 import { loadLinksCache, saveLinksCache, hostOf, normalizeUrl, classifyUrl } from './links.js';
 import { attachThumb } from './link-thumbs.js';
 import {
@@ -47,6 +48,7 @@ const settingsBtn = document.getElementById('settingsBtn');
 const pairPrompt = document.getElementById('pairPrompt');
 const pairForm = document.getElementById('pairForm');
 const pairCodeInput = document.getElementById('pairCodeInput');
+const pairError = document.getElementById('pairError');
 const controllerMain = document.getElementById('controllerMain');
 const stageUnlockWarn = document.getElementById('stageUnlockWarn');
 const transferBanner = document.getElementById('transferBanner');
@@ -577,25 +579,66 @@ connBadge.addEventListener('keydown', (e) => {
 });
 
 const LAST_SESSION_KEY = 'smc_last_session';
+const LAST_SECRET_KEY = 'smc_last_secret';
+let remoteSecret = '';
+let seenStateRev = -1;
+let seenLinksRev = -1;
+let lastResyncAt = 0;
 
-function connectToSession(code, prefBroker = 0) {
+function showPairPrompt(message = '') {
+  try { client?.destroy(); } catch {}
+  client = null;
+  sessionId = null;
+  remoteSecret = '';
+  sessionBadge.textContent = '------';
+  setConnectionUI('offline', '');
+  controllerMain.classList.add('hidden');
+  pairPrompt.classList.remove('hidden');
+  if (message) {
+    pairError.textContent = message;
+    pairError.classList.remove('hidden');
+  } else {
+    pairError.classList.add('hidden');
+  }
+}
+
+function forgetSavedSession() {
+  try { localStorage.removeItem(LAST_SESSION_KEY); localStorage.removeItem(LAST_SECRET_KEY); } catch {}
+  const url = new URL(window.location.href);
+  url.searchParams.delete('session');
+  url.searchParams.delete('b');
+  url.hash = '';
+  window.history.replaceState({}, '', url.toString());
+}
+
+function connectToSession(code, secret, prefBroker = 0) {
   if (client) {
     try { client.destroy(); } catch {}
     client = null;
   }
   sessionId = code.trim().toUpperCase();
+  remoteSecret = secret;
+  seenStateRev = -1;
+  seenLinksRev = -1;
   brokerIndex = Number.isInteger(Number(prefBroker)) ? Number(prefBroker) : 0;
-  try { localStorage.setItem(LAST_SESSION_KEY, sessionId); } catch {}
+  try {
+    localStorage.setItem(LAST_SESSION_KEY, sessionId);
+    localStorage.setItem(LAST_SECRET_KEY, secret);
+  } catch {}
   sessionBadge.textContent = sessionId;
   pairPrompt.classList.add('hidden');
+  pairError.classList.add('hidden');
   controllerMain.classList.remove('hidden');
 
+  // Never leave the secret sitting in the address bar / history.
   const url = new URL(window.location.href);
   url.searchParams.set('session', sessionId);
+  url.hash = '';
   window.history.replaceState({}, '', url.toString());
 
   client = new RemoteClient(sessionId, {
     brokerIndex,
+    secret,
     onStatusChange: (status, detail) => {
       if (status === 'connected') {
         setConnectionUI('online', '');
@@ -603,18 +646,40 @@ function connectToSession(code, prefBroker = 0) {
         client.send({ type: 'remote:links-request' });
       } else if (status === 'reconnecting') {
         const reasons = {
-          'peer-unavailable': 'מחפש את מסך הבמה — ודאו שדף המסך פתוח',
+          'peer-unavailable': 'מחפש את מסך הבמה — ודאו שדף המסך פתוח ושהקוד נכון',
           timeout: 'החיבור מתעכב, עובר לשרת חלופי...',
           network: 'אין חיבור לרשת, מנסה שוב...',
           'socket-closed': 'החיבור נותק, מתחבר מחדש...',
         };
         setConnectionUI('offline', reasons[detail?.reason] || 'מתחבר מחדש למסך הבמה...');
+      } else if (status === 'cmd-failed') {
+        showToast('הפעולה לא הגיעה למסך — נסו שוב כשהחיבור חוזר');
+      } else if (status === 'auth-required') {
+        forgetSavedSession();
+        showPairPrompt('⚠ חסר קוד אבטחה. סרקו שוב את ה-QR מהמסך, או הזינו את הקוד המלא (14 תווים).');
       } else {
         setConnectionUI('connecting', 'מתחבר למסך הבמה...');
       }
     },
     onMessage: (msg) => {
+      if (msg.type === 'stage:session-ended') {
+        forgetSavedSession();
+        showPairPrompt('⚠ מסך הבמה החליף קוד חיבור. סרקו את ה-QR החדש או הזינו את הקוד המלא.');
+        return;
+      }
+      if (msg.type === 'stage:hb') {
+        // Anti-entropy: the stage tells us its state/links revisions every few seconds; if we are behind, pull.
+        const behind =
+          (typeof msg.rev === 'number' && msg.rev !== seenStateRev) ||
+          (typeof msg.lrev === 'number' && msg.lrev !== seenLinksRev);
+        if (behind && Date.now() - lastResyncAt > 4000) {
+          lastResyncAt = Date.now();
+          client?.send({ type: 'remote:resync' });
+        }
+        return;
+      }
       if (msg.type === 'links:sync' && Array.isArray(msg.links)) {
+        if (typeof msg.lrev === 'number') seenLinksRev = msg.lrev;
         clearTimeout(linksOpTimer);
         links = msg.links;
         saveLinksCache(links);
@@ -625,6 +690,7 @@ function connectToSession(code, prefBroker = 0) {
           pushDeckSlideLive(deck, (stageState.visual.slideIndex || 0) + (Number(msg.delta) || 0));
         }
       } else if (msg.type === 'state:sync' && msg.state) {
+        if (typeof msg.state.rev === 'number') seenStateRev = msg.state.rev;
         stageState = msg.state;
         if (Array.isArray(msg.state.cachedAssetIds)) {
           msg.state.cachedAssetIds.forEach((id) => stageCachedAssets.add(id));
@@ -654,8 +720,18 @@ function connectToSession(code, prefBroker = 0) {
 
 pairForm.addEventListener('submit', (e) => {
   e.preventDefault();
-  const code = pairCodeInput.value.trim().toUpperCase();
-  if (code) connectToSession(code, 0);
+  const parsed = parsePairInput(pairCodeInput.value);
+  if (!parsed || !parsed.sessionId) {
+    pairError.textContent = '⚠ הקוד לא תקין. הזינו את הקוד המלא כפי שמופיע על מסך הבמה (14 תווים).';
+    pairError.classList.remove('hidden');
+    return;
+  }
+  if (!parsed.secret) {
+    pairError.textContent = '⚠ קוד בן 6 תווים כבר לא מספיק — לחיבור מאובטח צריך את הקוד המלא (14 תווים, מתחת ל-QR) או לסרוק את ה-QR.';
+    pairError.classList.remove('hidden');
+    return;
+  }
+  connectToSession(parsed.sessionId, parsed.secret, 0);
 });
 
 // --- Bottom Sheet Management ---
@@ -1114,19 +1190,9 @@ renameFormView.addEventListener('submit', async (e) => {
 // --- Switch Screen Code ---
 switchSessionBtn.addEventListener('click', () => {
   closeSheet();
-  try { client?.destroy(); } catch {}
-  client = null;
-  sessionId = null;
-  try { localStorage.removeItem(LAST_SESSION_KEY); } catch {}
-  sessionBadge.textContent = '------';
-  setConnectionUI('offline', '');
-  const url = new URL(window.location.href);
-  url.searchParams.delete('session');
-  url.searchParams.delete('b');
-  window.history.replaceState({}, '', url.toString());
+  forgetSavedSession();
+  showPairPrompt();
   pairCodeInput.value = '';
-  controllerMain.classList.add('hidden');
-  pairPrompt.classList.remove('hidden');
   setTimeout(() => pairCodeInput.focus(), 60);
 });
 
@@ -2334,15 +2400,19 @@ async function init() {
   await renderUnifiedList(true);
 
   const params = new URLSearchParams(window.location.search);
-  const urlCode = params.get('session');
+  const urlCode = (params.get('session') || '').trim().toUpperCase();
+  const hashSecret = new URLSearchParams(window.location.hash.replace(/^#/, '')).get('k') || '';
   const savedCode = (() => { try { return localStorage.getItem(LAST_SESSION_KEY); } catch { return null; } })();
-  const code = urlCode || savedCode;
+  const savedSecret = (() => { try { return localStorage.getItem(LAST_SECRET_KEY) || ''; } catch { return ''; } })();
   const bParam = Number(params.get('b') || 0);
-  if (code) {
-    connectToSession(code, bParam);
+  if (urlCode && hashSecret) {
+    // Fresh QR scan: the secret in the link wins.
+    connectToSession(urlCode, hashSecret.trim().toUpperCase(), bParam);
+  } else if (savedCode && savedSecret && (!urlCode || urlCode === savedCode)) {
+    connectToSession(savedCode, savedSecret, bParam);
   } else {
-    pairPrompt.classList.remove('hidden');
-    controllerMain.classList.add('hidden');
+    showPairPrompt(urlCode ? '⚠ הקישור חסר קוד אבטחה (או שהמסך החליף קוד). סרקו שוב את ה-QR מהמסך.' : '');
+    if (urlCode) pairCodeInput.value = urlCode;
   }
 }
 

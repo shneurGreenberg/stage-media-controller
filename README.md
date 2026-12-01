@@ -7,7 +7,14 @@ Real-time presentation and media controller built for live lessons and events �
 - **Stage Display (PC / Projector):** https://shneurgreenberg.github.io/stage-media-controller/
 - **Mobile Remote (Phone):** Scan the QR code shown on the Stage Display (or open https://shneurgreenberg.github.io/stage-media-controller/remote.html)
 
-In GitHub Pages mode, the phone and stage connect directly over WebRTC DataChannel (PeerJS) with chunked binary transfer, IndexedDB media storage, and 100% browser-side `.pptx` & `.pdf` slide rendering.
+In GitHub Pages mode, the phone and stage connect over encrypted MQTT-over-WSS public brokers (works without VPN in Russia), upgrading to a direct WebRTC DataChannel when possible, with chunked binary transfer, IndexedDB media storage, and 100% browser-side `.pptx` & `.pdf` slide rendering.
+
+## Connection & security notes
+
+- **Transport:** MQTT-over-WSS public brokers (works in Russia without a VPN); the phone upgrades to a direct WebRTC DataChannel (STUN/TURN) when it can, and always falls back to MQTT. The stage stays connected to every broker, the phone races them and keeps the healthy one; it reconnects with exponential backoff + jitter and fails over between brokers by itself.
+- **Reliability:** important commands carry an id, are acknowledged by the stage, retried (12 s) and de-duplicated; the stage sends a heartbeat with state/links revision numbers so a phone that missed an update resyncs by itself; large files are sent in chunks and **resume** after a disconnect from the chunks the stage already has.
+- **Pairing & privacy:** the QR link is `remote.html?session=<6 chars>#k=<8-char secret>`. The secret lives in the URL fragment (never sent to any server), the MQTT topic contains only a key-derived tag, and every message is AES-GCM encrypted with a key derived from `session + secret` (public brokers allow wildcard subscriptions, so hiding the topic alone would not be private). Manual entry needs the **full 14-char code** shown under the QR (`ABC234 K7Q9 XM2P`); the 6-char session code alone can no longer pair. Use **"קוד חדש"** on the stage QR card to rotate the session code + secret (all phones are disconnected and must scan again).
+- Run `localStorage.setItem('smc_debug','1')` in the console and reload to get a connection log.
 
 ## Views
 
